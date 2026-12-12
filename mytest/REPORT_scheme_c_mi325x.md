@@ -17,7 +17,7 @@
 2. **GEMM 调优是最大的单项收益，对 TP8 同样有效。** 从文档 TP8 到 TP8 + 调优：TTFT 降约 30%，TPOT 降约 45–50%，prefill 吞吐约 +50%。调优前看到的“C 快一倍”里，TTFT 和 prefill 吞吐的提升大约一半来自调优，TPOT 的提升约 85% 来自调优（32K/1K：20.74 → 11.12 ms 是调优，11.12 → 9.93 ms 才是 C 本身）。
 3. **C 的优势来自 prefill 按 token 切。** V4.1 attention 中不按头切分的计算（`wqkv_a`、indexer、压缩器、engram）在 TP8 上每卡都要对全部 token 算一遍，按 token 切后每卡只算 1/4；同时没有 attention 的 all-reduce，两个实例也分摊了排队。
 4. **MoE 的选择。** MegaMoE TP 优于 EP：EP 的纯 decode TPOT 是基线的 1.15–1.35 倍（TP 为 1.01–1.09 倍），prefill 吞吐低约 10%。MegaMoE TP 相对 base MoE 的优势在 prefill 为主的场景（低命中时 TPOT 低 20–27%）；纯 decode 时 base MoE 持平甚至更快（32K、c32：11.8 vs 13.2 ms）。
-5. **decode 采用按头切（fork 已有）。** 不按头切时 bs 4 慢 65%（14.5 vs 8.8 ms）。严格 token-split decode 的等效测量（第 4 节）：用现有 kernel 比按头切慢 29–47%，主要因为 64 头的 decode 注意力回退到慢 9 倍的 Triton kernel；如果有 64 头的快速 kernel，估算可以持平或快约 10%。
+5. **decode 采用按头切（fork 已有）。** 不按头切时 bs 4 慢 65%（14.5 vs 8.8 ms）。严格 token-split decode 的等效测量（第 4 节）：原 kernel 下比按头切慢 29–47%（64 头的 decode 注意力回退到慢 9 倍的 Triton kernel）；新增 64 头 HIP head-group decode 路径后，B ≤ 16 时持平，B = 32–64 时慢 12–15%（全宽权重读量），不值得完整实现。
 6. **正确性。** 所有配置的 mismatch 为 18.3–19.9/1k，severe 为 0（文档 17.7–20.8）；C + MegaMoE TP 和 EP 的 needle 都是 9/9。
 
 
@@ -41,6 +41,7 @@ decode 选按头切而不是严格的 token-split（owner 算全部 64 头），
 | `python/sglang/srt/layers/moe/mega_moe_gfx942.py`（新） | gfx942 MegaMoE 接入：从两棵 aiter 树（`$SGLANG_MEGA_TP_AITER_SRC`、`$SGLANG_MEGA_EP_AITER_SRC`）并排加载 kernel；TP/EP 权重转换（含 shared expert 切片）；CP 下直接用本卡的行，decode（行复制）时按行切分再 all-gather |
 | `layers/moe/mega_moe_flydsl.py`、`models/deepseek_v2.py`、`arg_groups/overrides.py`、`environ.py` | `--moe-a2a-backend megamoe` 在 `SGLANG_GFX942_MEGA_MOE=tp|ep` 时转到上面的实现；TP 模式保留 `--ep-size 1` |
 | `kernels/ops/gemm/fp8_kernel.py` | HIP 上按调优配置使用已有的 split-K / swap-AB 块量化 FP8 kernel |
+| `kernels/ops/attention/dsv4/triton_sparse_decode/triton_mla_kernels_decode_fused.py` | `SGLANG_GFX942_HIP_SPARSE_DECODE_HEAD_GROUPS=1`（默认关闭）：CUDA graph 中 > 16 头的 decode 走 HIP head-group kernel（第 4 节） |
 | `kernels/ops/gemm/configs/*AMD_Instinct_MI325X*block_shape=[32, 32].json`（15 个） | MI325X 上 V4.1 32×32 块量化线性层的调优配置（第 3 节） |
 | `mytest/` | 启动脚本（`launch_server_c.sh`、`launch_2x4_c.sh`）、MegaMoE 独立校验、GEMM 调优、压测子集（`run_subset.sh`）、对比表（`compare_results.py`）；评测文档脚本的副本（支持多实例逐个 flush / 预热） |
 
@@ -113,9 +114,29 @@ rocprof 归因（rank 0，ms/步；集合通信和 MoE 含 rocprof 造成的跨�
 | MoE | 2.55（M_r=1） | 5.68（M_r=4） |
 | 集合通信 | 0.98 | 2.42 |
 
-差距主要来自注意力核：两边的工作量（行 × 头）相同，但 gfx942 的 HIP 稀疏 decode kernel 只支持 ≤ 16 头，64 头的 decode 会回退到 Triton kernel，慢约 9 倍。fork 里有为这种情况准备的 head-group 路径（`SGLANG_GFX942_HIP_SPARSE_SPLITK_HEAD_GROUPS=1`，可选 `..._HG_ONE_LAUNCH`、`..._MLA_SHARE`，后者让所有头组共用一次 KV 收集），但它同时作用于 prefill CP 的 late-layer tail，本次测试中服务在第一批 extend 里卡住（GPU 空闲、无报错），需要调试。
+差距主要来自注意力核：两边的工作量（行 × 头）相同，但 gfx942 的 HIP 稀疏 decode kernel 只支持 ≤ 16 头，64 头的 decode 会回退到 Triton kernel，慢约 9 倍。fork 里已有的 head-group 开关（`SGLANG_GFX942_HIP_SPARSE_SPLITK_HEAD_GROUPS=1`）同时作用于 prefill CP 的 late-layer tail，服务会在第一批 extend 里卡住。所以新增了只在 CUDA graph 捕获（即 decode）时生效的 `SGLANG_GFX942_HIP_SPARSE_DECODE_HEAD_GROUPS=1`（默认关闭），64 头的 decode 改为按 16 头一组调用 HIP kernel；正确性 mismatch 16.0 / 16.7 per 1k，severe 0。
 
-如果 64 头也能用上快 kernel，估算每卡计算从约 14.0 降到约 9.7 ms/步，加上 MoE（M_r=4）约 5.2 ms 和 KV all-gather 约 0.3 ms，与按头切（实测 16.95 ms/步，含约 2.4 ms 集合通信）持平甚至快约 10%：省掉了 o_proj 的 all-reduce，多读的权重约 1.2 ms/步。所以严格 token-split decode 要先有 64 头的快速 decode 注意力 kernel 才有意义；用现有 kernel 会慢 29–47%。
+不按头切的 decode（= 严格方案的每卡计算）提速 20–33%（ms）：
+
+| bs | 默认（Triton） | head groups | head groups + 一次启动（`SGLANG_GFX942_HIP_SPARSE_HG_ONE_LAUNCH=1`） |
+|---|---|---|---|
+| 1 | 13.27 | 10.21 | 8.96 |
+| 2 | 13.82 | 10.80 | 9.57 |
+| 4 | 14.44 | 11.52 | 10.33 |
+| 8 | 15.92 | 13.25 | 12.13 |
+| 16 | 18.91 | 16.33 | 15.54 |
+
+据此重算严格 token-split decode（一次启动的 head groups）：
+
+| 每实例批量 B | 按头切（实测） | 严格 token-split（估算） | 相对按头切 |
+|---|---|---|---|
+| 4 | 9.02 ms | 8.96 ms | −1% |
+| 8 | 10.36 ms | 10.68 ms | +3% |
+| 16 | 13.04 ms | 13.61 ms | +4% |
+| 32 | 14.89 ms | 17.10 ms | +15% |
+| 64 | 19.26 ms | 21.55 ms | +12% |
+
+结论：有了 64 头的快速 kernel，严格 token-split decode 在 B ≤ 16 时与按头切持平，B = 32–64 时慢 12–15%。扣除 MoE 后剩下的差距来自全宽 GEMM 的 4 倍权重读量，省下的 o_proj all-reduce 补不回来。所以 decode 继续用按头切；严格 token-split 的完整实现（owner 行切分、每步 KV / 压缩器 / indexer 状态复制）没有性能收益，暂不实施。
 
 ## 5. 测试条件
 
@@ -348,7 +369,8 @@ rocprof 归因（rank 0，ms/步；集合通信和 MoE 含 rocprof 造成的跨�
 
 ## 8. 后续
 
-- 严格 token-split decode：先让 64 头的 decode 注意力用上 HIP head-group / MLA_SHARE kernel（修复 `SGLANG_GFX942_HIP_SPARSE_SPLITK_HEAD_GROUPS=1` 时的卡住问题），再按第 4 节的等效方法复测；值得做时再实现完整的 owner 行切分和每步 KV / 压缩器 / indexer 状态复制。
+- 严格 token-split decode：等效测量显示没有收益（第 4 节），暂不实施；若 decode 批量和 GEMM 权重读量的取舍变化（例如权重用 FP4 或更低精度），可以用 `profile_decode_pair.sh` 和第 4 节的方法复测。
+- `SGLANG_GFX942_HIP_SPARSE_SPLITK_HEAD_GROUPS=1` 在 prefill CP 的 late-layer tail 里卡住的原因还没查（本次用只作用于 decode 的新开关绕开了）。
 - 高命中短 extend 时 CP 的开销：可以考虑按新 token 数动态选择 CP 或 TP prefill。
 - decode 时 indexer 和 `wqkv_a` 仍在每卡全量计算，可以按 token 切分（不涉及权重读量），这也是 token-split decode 有可能占优的地方。
 

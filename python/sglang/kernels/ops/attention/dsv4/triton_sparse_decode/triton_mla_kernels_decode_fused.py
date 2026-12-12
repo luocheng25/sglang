@@ -3131,6 +3131,12 @@ _HIP_HEAD_GROUPS = os.environ.get(
 _HIP_HEAD_GROUPS_SPLITK = _HIP_HEAD_GROUPS and os.environ.get(
     "SGLANG_GFX942_HIP_SPARSE_SPLITK_HEAD_GROUPS", "0"
 ).lower() in ("1", "true")
+# Graph-captured decode rows with more than 16 query heads (decode without CP decode attention TP keeps all 64 heads
+# on a rank) on the same per-16-head-group launches. Gated on capture, so eager pooled rows (the CP late-layer tail
+# in prefill) keep their path.
+_HIP_HEAD_GROUPS_DECODE = os.environ.get(
+    "SGLANG_GFX942_HIP_SPARSE_DECODE_HEAD_GROUPS", "0"
+).lower() in ("1", "true")
 _hip_kernel = None
 _hip_kernel_prefill = None
 _hip_kernel_prefill_fused = None
@@ -3267,10 +3273,16 @@ def _hip_dual_scope(
         (
             h_q > 16
             and not (
-                _HIP_HEAD_GROUPS
-                and (not pooled or _HIP_HEAD_GROUPS_SPLITK)
-                and h_q % 16 == 0
+                h_q % 16 == 0
                 and s_q == 1
+                and (
+                    (_HIP_HEAD_GROUPS and (not pooled or _HIP_HEAD_GROUPS_SPLITK))
+                    or (
+                        _HIP_HEAD_GROUPS_DECODE
+                        and pooled
+                        and torch.cuda.is_current_stream_capturing()
+                    )
+                )
             )
         )
         or d_qk != 512

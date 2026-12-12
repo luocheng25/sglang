@@ -6,6 +6,8 @@
 #   router    : port $ROUTER_PORT (30000), round_robin
 # round_robin (not cache_aware): the benchmarks' prompts share one prefix per case, cache_aware would send a whole case
 # to one instance. The benchmark scripts (mytest/eval, WORKER_PORTS) flush and warm the prefix on every instance.
+# Health checks, circuit breaker and retries are off: /health of an instance busy with long prefills can time out,
+# and the router would then send every request to the other instance (or resend one).
 #
 # Usage: [MOE=tp|ep] [ROUTER_ONLY=1] mytest/launch_2x4_c.sh [extra sglang args for both instances]
 #   Logs: mytest/logs/2x4_${MOE}_g0.log, _g1.log, _router.log. The script runs the router in the foreground; stopping
@@ -41,4 +43,5 @@ healthy "$PORT0" && healthy "$PORT1" || { echo "FATAL: instances on $PORT0 / $PO
 echo "[2x4-c] moe=$MOE workers=127.0.0.1:$PORT0,127.0.0.1:$PORT1 router=:$ROUTER_PORT (round_robin)"
 "$VENV/bin/python" -m sglang_router.launch_router --host 127.0.0.1 --port "$ROUTER_PORT" \
   --worker-urls "http://127.0.0.1:$PORT0" "http://127.0.0.1:$PORT1" \
-  --policy round_robin --request-timeout-secs 7200 --log-level warn 2>&1 | tee "$LOGS/2x4_${MOE}_router.log"
+  --policy round_robin --request-timeout-secs 7200 --log-level warn \
+  --disable-health-check --disable-circuit-breaker --disable-retries 2>&1 | tee "$LOGS/2x4_${MOE}_router.log"

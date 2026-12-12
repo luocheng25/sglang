@@ -6,13 +6,14 @@
 #   MoE on aiter MegaMoE behind --moe-a2a-backend megamoe (python/sglang/srt/layers/moe/mega_moe_gfx942.py):
 #     MOE=tp  MegaMoeTPGfx942 (ag_rs, every expert on every rank at I/4, --ep-size 1, shared expert inside)
 #     MOE=ep  MegaMoEGfx942 (EP4, 96 experts per rank at the full I, shared expert beside it)
+#     MOE=base the guide's MoE (FlyDSL exact a16w4, TP4 / EP1, no a2a backend): control group for MegaMoE
 # Two of these (GPUs 0-3, 4-7) behind a router make the 2x4 deployment (mytest/launch_2x4_c.sh).
 # The serving settings and kernel switches follow evaluation/launch_server_flash.sh (the guide's TP8 / EP1 server);
 # only its TP8-layout switches are left out (AITER_GFX942_DSV41_A16WMIX_TP8EP1 / TP8_KSPLIT_COMPILED: TP4 must not
 # set them).
 #
 # Usage: [VAR=value ...] mytest/launch_server_c.sh [extra sglang args]
-#   MOE (tp) | ep          DEVS (0,1,2,3)   PORT (30001)   NUMA (0)   HOST (127.0.0.1)
+#   MOE (tp) | ep | base   DEVS (0,1,2,3)   PORT (30001)   NUMA (0)   HOST (127.0.0.1)
 #   MEMFRAC (0.80)   MAXRUN (136)   CHUNKED_PREFILL_SIZE (16384)   MAX_PREFILL_TOKENS (16384)
 #   CP (1) | 0             0: plain TP4 attention (no prefill CP), the MoE unchanged
 #   DECODE_ATTN_TP (1) | 0 1: decode attention head-split over the CP group (--enable-cp-decode-attn-tp); 0: every
@@ -39,7 +40,7 @@ CP="${CP:-1}"
 RADIX="${RADIX:-on}"
 GRAPH="${GRAPH:-decode_only}"
 MEGA_LOCAL_TOKENS="${MEGA_LOCAL_TOKENS:-8192}"
-case "$MOE" in tp) EP_SIZE=1 ;; ep) EP_SIZE=4 ;; *) die "MOE must be tp or ep (got $MOE)" ;; esac
+case "$MOE" in tp | base) EP_SIZE=1 ;; ep) EP_SIZE=4 ;; *) die "MOE must be tp, ep or base (got $MOE)" ;; esac
 [[ "$CP" == 0 || "$CP" == 1 ]] || die "CP must be 0 or 1"
 [[ -f "$MODEL/config.json" || "${SGLANG_LAUNCHER_DRY_RUN:-0}" == 1 ]] || die "missing model: $MODEL"
 for d in "$SGLANG_MEGA_TP_AITER_SRC" "$SGLANG_MEGA_EP_AITER_SRC" /sgl-workspace/mori/python; do
@@ -79,9 +80,15 @@ export SGLANG_DISABLE_SYMMETRIC_ALLOCATIONS=1 SGLANG_DSV41_AITER_PREFILL_SCHEDUL
 export SGLANG_DSV41_DSPARK_SPEC_MOE_CONTEXT=0 SGLANG_DSV41_DSPARK_DRAFT_INT4=0 SGLANG_DSV41_DSPARK_TRITON_BF16_MOE=0
 
 # ---- scheme C ------------------------------------------------------------------------------------------------------
-export SGLANG_AMD_USE_FLYDSL_MEGA_MOE=1 SGLANG_GFX942_MEGA_MOE="$MOE"
-export SGLANG_GFX942_MEGA_MOE_MAX_LOCAL_TOKENS="$MEGA_LOCAL_TOKENS"
-export MORI_SHMEM_HEAP_SIZE="${MORI_SHMEM_HEAP_SIZE:-16G}"
+MOE_ARGS=()
+if [[ "$MOE" != base ]]; then
+  export SGLANG_AMD_USE_FLYDSL_MEGA_MOE=1 SGLANG_GFX942_MEGA_MOE="$MOE"
+  export SGLANG_GFX942_MEGA_MOE_MAX_LOCAL_TOKENS="$MEGA_LOCAL_TOKENS"
+  export MORI_SHMEM_HEAP_SIZE="${MORI_SHMEM_HEAP_SIZE:-16G}"
+  MOE_ARGS=(--moe-a2a-backend megamoe)
+else
+  unset SGLANG_AMD_USE_FLYDSL_MEGA_MOE SGLANG_GFX942_MEGA_MOE
+fi
 CP_ARGS=()
 if [[ "$CP" == 1 ]]; then
   export SGLANG_DSV41_HIP_PREFILL_CP=1
@@ -106,7 +113,7 @@ OVERLAP_ARGS=(--disable-overlap-schedule)
 CMD=("$VENV/bin/python" -m sglang.launch_server
   --model-path "$MODEL" --trust-remote-code --tp 4 --ep-size "$EP_SIZE"
   "${GRAPH_ARGS[@]}" "${RADIX_ARGS[@]}" "${OVERLAP_ARGS[@]}" "${CP_ARGS[@]}"
-  --moe-a2a-backend megamoe
+  "${MOE_ARGS[@]}"
   --json-model-override-args '{"language_model_only": true}'
   --max-running-requests "$MAXRUN" --chunked-prefill-size "$CHUNKED_PREFILL_SIZE" --max-prefill-tokens "$MAX_PREFILL_TOKENS"
   --mem-fraction-static "$MEMFRAC" --disable-shared-experts-fusion

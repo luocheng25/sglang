@@ -17,7 +17,7 @@ CATEGORIES = [
     ("attention core", r"_fused_gather_attn_dsv4|flash_mla|_fwd_kernel|sparse_attn|sparse_mla"),
     ("bf16 GEMM (wo_a etc.)", r"^Cijk_|wv_splitk|wvSplitK"),
     ("indexer", r"fp4_decode_logits|topk_split|topk_main|_index_q|_rope_tail_fake_quant|flash_index|_map_compact_selection|_gather_candidate|_candidate_|indexer"),
-    ("MoE (MegaMoE / router)", r"a8w4_|mega_moe|topk_gating|_router_gemv|moe_|fused_moe|flydsl_moe|_moe"),
+    ("MoE (MegaMoE / router)", r"a8w4_|mega_moe|topk_gating|_router_gemv|moe_|fused_moe|flydsl_moe|_moe|gemm[12]_a16w4"),
     ("collectives", r"ar_ll|allgather|all_gather|cross_device_reduce|ncclDevKernel|allreduce|all_reduce|reduce_scatter|quick_ar"),
 ]
 STEP = re.compile(r"_vocab_parallel_embedding_kernel")

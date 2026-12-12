@@ -29,6 +29,11 @@ rank holds all rows: each rank runs its contiguous share and the outputs are all
 in ``comm_mode="ar"`` (every rank the same rows, every rank the whole output), which borrows the ag_rs instance's
 routed weights.
 
+FlyDSL traces each kernel specialization on its first use in a process; the TP layer has a few per batch-size tier
+and, past its H-split edge, one per batch size. TP batches from ``_BUCKET_FROM`` rows per rank on are therefore
+padded to a multiple of ``_ROW_BUCKET``, and ``SGLANG_GFX942_MEGA_TP_WARMUP`` runs the first layer over every tier
+and bucket at load time.
+
 The kernels come from two other aiter trees, ``$SGLANG_MEGA_TP_AITER_SRC`` and ``$SGLANG_MEGA_EP_AITER_SRC``, whose
 ``aiter/ops/flydsl`` packages are imported next to the installed aiter as ``_sgl_mega_tp`` / ``_sgl_mega_ep``
 (``aiter.ops.flydsl.`` in their sources renamed; modules byte-identical to the installed ones shared). Both need
@@ -49,6 +54,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
 import torch
+import triton
+import triton.language as tl
 
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel
@@ -68,10 +75,15 @@ _EP_OWN = re.compile(r"kernels\.mega_moe_gfx942(\.[\w.]+)?")
 _DEFAULT_LOCAL_TOKENS = 8192
 # The ar instance's max_local_tokens (replicated rows / world): decode batches up to 4x this take it.
 _AR_LOCAL_TOKENS = 256
+# TP batches of at least _BUCKET_FROM rows per rank are padded to a multiple of _ROW_BUCKET: the ag_rs kernels past
+# their H-split edge (M_r 1536 in M7) specialize per batch size, each new size a FlyDSL trace on its first use.
+_BUCKET_FROM = 1024
+_ROW_BUCKET = 256
 
 _LOADED: dict = {}
 _EP_STATE: dict = {}
 _TP_AR_LOGGED = False
+_TP_WARMED = False
 
 
 def mode() -> str:
@@ -359,6 +371,61 @@ def _build_tp(layer) -> None:
     _release(layer.w13_weight, layer.w2_weight, getattr(layer, "w13_weight_scale_inv", None))
     _release(getattr(layer, "w13_weight_scale", None), getattr(layer, "w2_weight_scale", None))
     _release(getattr(layer, "w2_weight_scale_inv", None))
+    global _TP_WARMED
+    if not _TP_WARMED and envs.SGLANG_GFX942_MEGA_TP_WARMUP.get():
+        _TP_WARMED = True
+        _warmup_tp(layer)
+
+
+def _bucket_rows(n: int) -> int:
+    """Rows per rank of a TP batch of n: from _BUCKET_FROM on, the next multiple of _ROW_BUCKET (the padding rows
+    route nowhere)."""
+    if n < _BUCKET_FROM:
+        return n
+    b = -(-n // _ROW_BUCKET) * _ROW_BUCKET
+    return b if b <= _max_local_tokens() else n
+
+
+def _warmup_sizes(top: int) -> list:
+    """Batch sizes up to top that reach every tier of the TP layer: all up to 32, then ~8% apart, 2^k and 2^k + 1,
+    and from _BUCKET_FROM on every bucket."""
+    sizes, m, k = set(range(1, 33)), 32.0, 32
+    while m < top:
+        m *= 1.08
+        sizes.add(int(m))
+    while k <= top:
+        sizes.update((k, k + 1))
+        k *= 2
+    sizes = {_bucket_rows(s) for s in sizes if s <= top}
+    sizes.update(range(_BUCKET_FROM, top + 1, _ROW_BUCKET))
+    return sorted(s for s in sizes if s <= top)
+
+
+def _warmup_tp(layer) -> None:
+    """Run the first TP layer once per batch-size tier at load time (collective, every rank in step). FlyDSL 0.5.3
+    traces a kernel's Python body on its first use in a process, before any cache lookup: seconds per tier, which
+    otherwise stall the first prefill that reaches a tier (~10 s on every rank of the instance). The compiled
+    kernels are shared by every layer; the decode sizes CUDA graph capture runs again later."""
+    import time
+
+    t0, n = time.perf_counter(), 0
+    for inst in (layer._gfx942_mega_tp, getattr(layer, "_gfx942_mega_tp_ar", None)):
+        if inst is None:
+            continue
+        cfg, dev = inst.cfg, inst.device
+        k, top = cfg.topk, cfg.max_local_tokens * (cfg.world_size if cfg.comm_mode == "ar" else 1)
+        for m in _warmup_sizes(top):
+            x = torch.zeros((m, cfg.model_dim), dtype=torch.bfloat16, device=dev)
+            rows = torch.arange(m, dtype=torch.int32, device=dev).unsqueeze(1)
+            cols = torch.arange(k, dtype=torch.int32, device=dev).unsqueeze(0)
+            shared = torch.full((m, 1), cfg.experts, dtype=torch.int32, device=dev)
+            route = torch.cat([(rows * 7 + cols * 61) % cfg.experts, shared], 1)
+            weights = torch.full((m, k + 1), 1.0 / k, dtype=torch.float32, device=dev)
+            inst.forward(x, weights, route, out=torch.empty_like(x))
+            n += 1
+        torch.cuda.synchronize(dev)
+    torch.cuda.empty_cache()
+    logger.info("MegaMoE gfx942 tp: warmed up %d batch sizes in %.1f s", n, time.perf_counter() - t0)
 
 
 def _build_tp_ar(tp, cfg, weights, dp_layer, group, device):
@@ -510,44 +577,130 @@ def forward(
     ar = getattr(moe.experts, "_gfx942_mega_tp_ar", None)
     if split and ar is not None and 0 < total <= _AR_LOCAL_TOKENS * world:
         # Every rank passes the same rows and routing and gets the whole output, the same on every rank.
-        real = _real_rows(moe, forward_batch, 0, total)
-        ids, weights = _route(moe, hidden_states, forward_batch, real)
-        if not moe.routed_scaling_factor_fused_in_topk:
-            weights = weights * moe.routed_scaling_factor
-        return _forward_tp(moe, hidden_states, ids, weights, total, layer=ar)
+        route, wts = _tp_routes(moe, hidden_states, forward_batch, total, 0)
+        return _run_tp(ar, hidden_states, route, wts, total)
+    tp = mode() == "tp"
     if split:
         per = -(-total // world)
+        per = _bucket_rows(per) if tp else per
         start = min(rank * per, total)
         x = hidden_states[start : min(start + per, total)]
     else:
-        per, start, x = total, 0, hidden_states
-    real = _real_rows(moe, forward_batch, start, x.shape[0])
-    ids, weights = _route(moe, x, forward_batch, real)
-    if not moe.routed_scaling_factor_fused_in_topk:
-        weights = weights * moe.routed_scaling_factor
-    if mode() == "tp":
-        y = _forward_tp(moe, x, ids, weights, per)
+        per, start, x = (_bucket_rows(total) if tp else total), 0, hidden_states
+    if tp:
+        route, wts = _tp_routes(moe, x, forward_batch, per, start)
+        y = _run_tp(moe.experts._gfx942_mega_tp, x, route, wts, per)
     else:
+        real = _real_rows(moe, forward_batch, start, x.shape[0])
+        ids, weights = _route(moe, x, forward_batch, real)
+        if not moe.routed_scaling_factor_fused_in_topk:
+            weights = weights * moe.routed_scaling_factor
         y = _forward_ep(moe, x, ids, weights, per)
     if not split:
-        return y
+        return y if per == total else y[:total]
     out = hidden_states.new_empty((world * per, hidden))
     group.all_gather_into_tensor(out, y)
     return out[:total]
 
 
-def _forward_tp(moe, x, ids, weights, per: int, layer=None) -> torch.Tensor:
-    """[per, H]: these rows (padded to ``per``) through the TP layer (default the ag_rs one), the shared expert as
-    column E."""
-    layer = layer if layer is not None else moe.experts._gfx942_mega_tp
+@triton.jit(do_not_specialize=["n", "per", "start", "real_rows"])
+def _routes_kernel(
+    ids_ptr,
+    w_ptr,
+    real_ptr,
+    route_ptr,
+    wts_ptr,
+    n,
+    per,
+    start,
+    real_rows,
+    scale,
+    shared_id,
+    ids_stride,
+    w_stride,
+    K: tl.constexpr,
+    KP: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    REAL: tl.constexpr,
+):
+    # REAL 0: all n rows are tokens; 1: *real_ptr - start of them (the batch's non-padded count); 2: real_rows.
+    r = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)[:, None]
+    c = tl.arange(0, KP)[None, :]
+    if REAL == 1:
+        real = tl.minimum(tl.maximum(tl.load(real_ptr).to(tl.int64) - start, 0), n)
+    elif REAL == 2:
+        real = real_rows
+    else:
+        real = n
+    in_row = r < n
+    tok = r < real
+    ids = tl.load(ids_ptr + r * ids_stride + c, mask=in_row & (c < K), other=-1).to(tl.int32)
+    w = tl.load(w_ptr + r * w_stride + c, mask=in_row & (c < K), other=0.0).to(tl.float32) * scale
+    first = tl.load(ids_ptr + r * ids_stride, mask=in_row, other=-1).to(tl.int32)
+    ids = tl.where(tok, ids, -1)
+    route = tl.where(c == K, tl.where(tok & (first >= 0), shared_id, -1), ids)
+    wt = tl.where(c == K, tl.where(in_row, 1.0, 0.0), w)
+    mask = (r < per) & (c <= K)
+    tl.store(route_ptr + r * (K + 1) + c, route, mask=mask)
+    tl.store(wts_ptr + r * (K + 1) + c, wt, mask=mask)
+
+
+def _build_routes(ids, weights, per: int, shared_id: int, scale=1.0, real_t=None, real_i=None, start=0):
+    """(route int32 [per, K + 1], weights f32 [per, K + 1]) of the TP layer in one launch: the top-K of the first
+    n rows then the shared expert (id shared_id, weight 1); the rows past the real tokens (real_t: device count of
+    the batch's non-padded tokens, less start; real_i: their count) and those past n route nowhere."""
     n, k = ids.shape
-    e = moe.experts.num_experts
-    route = torch.full((per, k + 1), -1, dtype=torch.int32, device=x.device)
-    wts = torch.zeros((per, k + 1), dtype=torch.float32, device=x.device)
-    route[:n, :k] = ids
-    route[:n, k] = torch.where(ids[:, 0] >= 0, e, -1)
-    wts[:n, :k] = weights
-    wts[:n, k] = 1.0
+    route = torch.empty((per, k + 1), dtype=torch.int32, device=ids.device)
+    wts = torch.empty((per, k + 1), dtype=torch.float32, device=ids.device)
+    mode_ = 1 if real_t is not None else (2 if real_i is not None else 0)
+    block = 64
+    _routes_kernel[(triton.cdiv(per, block),)](
+        ids,
+        weights,
+        real_t if real_t is not None else ids,
+        route,
+        wts,
+        n,
+        per,
+        start,
+        real_i or 0,
+        float(scale),
+        shared_id,
+        ids.stride(0),
+        weights.stride(0),
+        K=k,
+        KP=triton.next_power_of_2(k + 1),
+        BLOCK_R=block,
+        REAL=mode_,
+    )
+    return route, wts
+
+
+def _tp_routes(moe, x, forward_batch, per: int, start: int):
+    """The TP layer's routing of these rows (padded to per): the gate (the split-K decode router where it serves, as
+    the base MoE path), the top-K, then _build_routes; three launches at decode."""
+    k = moe.top_k
+    if x.shape[0] == 0:
+        ids = x.new_empty((0, k), dtype=torch.int32)
+        weights = x.new_empty((0, k), dtype=torch.float32)
+        return _build_routes(ids, weights, per, moe.experts.num_experts)
+    from sglang.srt.models.deepseek_common.amd import deepseek_v2_hip_moe as hip_moe
+
+    logits, partials = hip_moe.forward_gate(moe, x, None, fused_gate=True)
+    out = moe.topk(x, logits, **({} if partials is None else {"router_logits_partials": partials}))
+    scale = 1.0 if moe.routed_scaling_factor_fused_in_topk else moe.routed_scaling_factor
+    meta = getattr(forward_batch, "attn_cp_metadata", None) if forward_batch is not None else None
+    actual = getattr(meta, "per_rank_actual_token", None)
+    if actual is not None and not _rows_replicated(forward_batch):
+        real_t, real_i = None, int(actual[get_parallel().attn_cp_rank])
+    else:
+        real_t, real_i = moe.topk.routing_inputs()[0], None
+    return _build_routes(out.topk_ids, out.topk_weights, per, moe.experts.num_experts, scale, real_t, real_i, start)
+
+
+def _run_tp(layer, x, route, wts, per: int) -> torch.Tensor:
+    """[per, H]: these rows (padded to ``per``) through a TP layer with their routing."""
+    n = x.shape[0]
     if n == per:
         rows = x.contiguous()
     else:
@@ -555,6 +708,13 @@ def _forward_tp(moe, x, ids, weights, per: int, layer=None) -> torch.Tensor:
         rows[:n] = x
     # out=: without it the result can be a view of the layer's buffer, which the next layer's call overwrites.
     return layer.forward(rows, wts, route, out=torch.empty_like(rows))
+
+
+def _forward_tp(moe, x, ids, weights, per: int, layer=None) -> torch.Tensor:
+    """[per, H]: these rows with top-K ids / weights (padded to ``per``) through the TP layer (default the ag_rs one),
+    the shared expert as column E."""
+    route, wts = _build_routes(ids, weights, per, moe.experts.num_experts)
+    return _run_tp(layer if layer is not None else moe.experts._gfx942_mega_tp, x, route, wts, per)
 
 
 def _forward_ep(moe, x, ids, weights, per: int) -> torch.Tensor:

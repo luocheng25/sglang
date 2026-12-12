@@ -20,6 +20,9 @@ export PYTHONPATH="$AITER_ROOT:$SGLANG_ROOT/python"
 export EXTRA_PYTHONPATH="${EXTRA_PYTHONPATH:-$VENV/flydsl053}"
 export FLYDSL_RUNTIME_CACHE_DIR="${FLYDSL_RUNTIME_CACHE_DIR:-$VENV/flydsl053_cache}"
 export PYTHONPATH="$EXTRA_PYTHONPATH:$PYTHONPATH"
+# Triton autotune results on disk: a new key otherwise benchmarks every config in each new process (the V4.1
+# attention kernels key on a token bucket: ~2 s on the first extend of a new size, ~40 s of CUDA graph capture).
+export TRITON_CACHE_AUTOTUNING="${TRITON_CACHE_AUTOTUNING:-1}"
 # MegaMoE trees loaded side by side with the base aiter (scheme C), and the FlyDSL / MORI they need.
 # MegaMoE TP: luocheng/mega-tp-v41-tp4 M7 (7514d9211); M6 (6df8b82e2) in /sgl-workspace/aiter-megatp
 export SGLANG_MEGA_TP_AITER_SRC="${SGLANG_MEGA_TP_AITER_SRC:-/sgl-workspace/aiter-megatp-m7}"

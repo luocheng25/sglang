@@ -6,6 +6,7 @@ the GPUs' use is recorded; again every --every seconds while the stall lasts (at
 The end of a workload looks the same (the last batch line, then silence): those dumps show the scheduler idle in its
 event loop and are labelled "idle?" in the index.
 Usage: python3 mytest/stall_watch.py --log mytest/logs/server.log [--root PID] [--port 30001] [--stall 3] [--out DIR]
+       python3 mytest/stall_watch.py --continuous 120 --every 1.5 [--root PID] [--out DIR]   (snapshots on a timer)
 Index of the dumps: <out>/index.txt (one line per stall: start time, last batch line, dump files).
 """
 
@@ -85,18 +86,41 @@ def dump(out, tag, pids, native):
     return files
 
 
+def continuous(args):
+    """Dump every scheduler every --every seconds for --continuous seconds (a stall before any batch line, e.g. while
+    the first requests of a workload wait to be scheduled, never trips the log-gap trigger)."""
+    index = open(os.path.join(args.out, "index.txt"), "a", buffering=1)
+    end, n = time.time() + args.continuous, 0
+    while time.time() < end:
+        t0 = time.time()
+        tag = f"c{n:04d}_{time.strftime('%H%M%S')}"
+        files = dump(args.out, tag, schedulers(args.root), args.native)
+        tops = []
+        for f, text in files:
+            main_thread = text.split("Thread ", 2)[1] if "Thread " in text else text
+            frames = [x.strip() for x in main_thread.splitlines()[1:3]]
+            tops.append(f"{os.path.basename(f)}: {' <- '.join(frames)}")
+        index.write(f"{tag} ({time.time() - t0:.1f} s)\n" + "".join(f"   {x}\n" for x in tops))
+        n += 1
+        time.sleep(max(0.0, args.every - (time.time() - t0)))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--log", required=True)
+    ap.add_argument("--log", default="", help="the server log (log-gap trigger)")
     ap.add_argument("--root", type=int, default=0, help="the server's launch PID (default: every scheduler)")
     ap.add_argument("--port", type=int, default=0, help="the server's port: skip gaps with no request in flight")
     ap.add_argument("--stall", type=float, default=3.0)
     ap.add_argument("--every", type=float, default=4.0)
     ap.add_argument("--max-dumps", type=int, default=3)
+    ap.add_argument("--continuous", type=float, default=0, help="instead: dump every --every s for this many s")
     ap.add_argument("--native", action="store_true")
     ap.add_argument("--out", default="stalls")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
+    if args.continuous:
+        continuous(args)
+        return
     index = open(os.path.join(args.out, "index.txt"), "a", buffering=1)
     fh = open(args.log, errors="replace")
     fh.seek(0, os.SEEK_END)

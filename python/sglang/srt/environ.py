@@ -1123,6 +1123,9 @@ class Envs:
     # that shares the ag_rs one's routed weights; off: split those rows over the ranks into the ag_rs layer and
     # all-gather the output.
     SGLANG_GFX942_MEGA_TP_DECODE_AR = EnvBool(False)
+    # TP: run the first layer once per batch-size tier at load time (FlyDSL traces every kernel specialization on
+    # its first use in a process: ~10 s stalls on the first prefills otherwise).
+    SGLANG_GFX942_MEGA_TP_WARMUP = EnvBool(True)
     SGLANG_AITER_MEGA_EPLB_PREFILL_ONLY = EnvBool(False)
     SGLANG_AITER_MEGA_EPLB_FUSED_MAP_RECORD = EnvBool(False)
     # Above 8192 tokens of context, aiter's non-static workspace is large enough

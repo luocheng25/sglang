@@ -17,7 +17,7 @@
 2. **GEMM 调优是最大的单项收益，对 TP8 同样有效。** 从文档 TP8 到 TP8 + 调优：TTFT 降约 30%，TPOT 降约 45–50%，prefill 吞吐约 +50%。调优前看到的“C 快一倍”里，TTFT 和 prefill 吞吐的提升大约一半来自调优，TPOT 的提升约 85% 来自调优（32K/1K：20.74 → 11.12 ms 是调优，11.12 → 9.93 ms 才是 C 本身）。
 3. **C 的优势来自 prefill 按 token 切。** V4.1 attention 中不按头切分的计算（`wqkv_a`、indexer、压缩器、engram）在 TP8 上每卡都要对全部 token 算一遍，按 token 切后每卡只算 1/4；同时没有 attention 的 all-reduce，两个实例也分摊了排队。
 4. **MoE 的选择。** MegaMoE TP 优于 EP：EP 的纯 decode TPOT 是基线的 1.15–1.35 倍（TP 为 1.01–1.09 倍），prefill 吞吐低约 10%。MegaMoE TP 相对 base MoE 的优势在 prefill 为主的场景（低命中时 TPOT 低 20–27%）；纯 decode 时 base MoE 持平甚至更快（32K、c32：11.8 vs 13.2 ms）。
-5. **decode 采用按头切（fork 已有）。** 不按头切时 bs 4 慢 65%（14.5 vs 8.8 ms）。严格 token-split decode 估算最多与按头切持平，后续做原型实测（第 4 节）。
+5. **decode 采用按头切（fork 已有）。** 不按头切时 bs 4 慢 65%（14.5 vs 8.8 ms）。严格 token-split decode 的等效测量（第 4 节）：用现有 kernel 比按头切慢 29–47%，主要因为 64 头的 decode 注意力回退到慢 9 倍的 Triton kernel；如果有 64 头的快速 kernel，估算可以持平或快约 10%。
 6. **正确性。** 所有配置的 mismatch 为 18.3–19.9/1k，severe 为 0（文档 17.7–20.8）；C + MegaMoE TP 和 EP 的 needle 都是 9/9。
 
 
@@ -91,16 +91,31 @@ rocprof 显示，attention 不按头切时（attn_tp=1），bs 4 的 decode 一�
 | 按头切（`--enable-cp-decode-attn-tp`，当前采用） | **8.82 ms** | **13.06 ms** |
 | 文档 TP8（8 卡，未调优，参考） | 16.2 ms | 18.9 ms |
 
-严格 token-split decode（每个 token 只由 owner 卡算全部 64 头，KV 和状态每步复制到所有卡）没有实现，估算如下：
+严格 token-split decode（每个 token 只由 owner 卡算全部 64 头，KV 和状态每步复制到所有卡）没有完整实现，先做了**等效测量**：总批量 B 时，严格方案每卡的计算是“自己的 B/4 行 × 64 头 × 全量权重”，与“不按头切、批量 B/4”的每卡计算完全相同；只有 MoE 不同（严格方案每卡 M_r = B/4），用同日实测的 MegaMoE TP 耗时修正（M_r = 1/2/4/8/16：47/75/129/200/280 µs/层，40 层）。两边的小 all-gather（MoE 输出 / 新 KV）相互抵消。
 
-| | 按头切（当前） | 严格 token-split |
+| 每实例批量 B | 按头切（实测） | 不按头切 @ B/4（实测） | MoE 修正 | 严格 token-split（估算） | 相对按头切 |
+|---|---|---|---|---|---|
+| 4 | 9.02 ms | 13.27 ms | +0 | 13.3 ms | +47% |
+| 8 | 10.36 ms | 13.82 ms | +1.1 ms | 14.9 ms | +44% |
+| 16 | 13.04 ms | 14.44 ms | +3.3 ms | 17.7 ms | +36% |
+| 32 | 14.89 ms | 15.92 ms | +5.0 ms | 20.9 ms | +40% |
+| 64 | 19.26 ms | 18.91 ms | +6.0 ms | 24.9 ms | +29% |
+
+rocprof 归因（rank 0，ms/步；集合通信和 MoE 含 rocprof 造成的跨卡等待，计算类 kernel 可靠）：
+
+| 类别 | 不按头切 bs 4（= 严格方案 B=16 的每卡计算） | 按头切 bs 16 |
 |---|---|---|
-| 每卡读的注意力权重 | 1/4（约 1.35 GB/步） | 全量（约 5.4 GB/步） |
-| 注意力核工作量（每卡） | B × 16 头 | B/4 × 64 头（相同） |
-| 层内集合通信 | o_proj all-reduce + MoE 后 all-gather | 新 KV / 状态 all-gather（小） |
-| 估算 | — | bs 4 约慢 10%；bs 16–64 大致持平；更大批时可能反超 |
+| 块量化 GEMM | 2.53 | 1.89 |
+| **注意力核** | **4.86**（Triton `_fused_gather_attn_dsv4_dual_scope`） | **0.55**（HIP `sparse_mla_decode_gfx942`） |
+| bf16 GEMM（`wo_a`） | 1.38 | 0.85 |
+| indexer | 0.36 | 0.43 |
+| 其他（mHC、norm、量化等） | 4.87 | 5.12 |
+| MoE | 2.55（M_r=1） | 5.68（M_r=4） |
+| 集合通信 | 0.98 | 2.42 |
 
-小批 decode 的 GEMM 时间由读权重决定，按 token 切不会减少它，而权重读量是 4 倍；省下的集合通信在小批时主要是延迟，节省有限。这部分将在后续原型中实测。
+差距主要来自注意力核：两边的工作量（行 × 头）相同，但 gfx942 的 HIP 稀疏 decode kernel 只支持 ≤ 16 头，64 头的 decode 会回退到 Triton kernel，慢约 9 倍。fork 里有为这种情况准备的 head-group 路径（`SGLANG_GFX942_HIP_SPARSE_SPLITK_HEAD_GROUPS=1`，可选 `..._HG_ONE_LAUNCH`、`..._MLA_SHARE`，后者让所有头组共用一次 KV 收集），但它同时作用于 prefill CP 的 late-layer tail，本次测试中服务在第一批 extend 里卡住（GPU 空闲、无报错），需要调试。
+
+如果 64 头也能用上快 kernel，估算每卡计算从约 14.0 降到约 9.7 ms/步，加上 MoE（M_r=4）约 5.2 ms 和 KV all-gather 约 0.3 ms，与按头切（实测 16.95 ms/步，含约 2.4 ms 集合通信）持平甚至快约 10%：省掉了 o_proj 的 all-reduce，多读的权重约 1.2 ms/步。所以严格 token-split decode 要先有 64 头的快速 decode 注意力 kernel 才有意义；用现有 kernel 会慢 29–47%。
 
 ## 5. 测试条件
 
@@ -333,7 +348,7 @@ rocprof 显示，attention 不按头切时（attn_tp=1），bs 4 的 decode 一�
 
 ## 8. 后续
 
-- 严格 token-split decode 原型（每个 token 只由 owner 算全部 64 头，每步复制 KV / 压缩器 / indexer 状态），实测与按头切的差距。
+- 严格 token-split decode：先让 64 头的 decode 注意力用上 HIP head-group / MLA_SHARE kernel（修复 `SGLANG_GFX942_HIP_SPARSE_SPLITK_HEAD_GROUPS=1` 时的卡住问题），再按第 4 节的等效方法复测；值得做时再实现完整的 owner 行切分和每步 KV / 压缩器 / indexer 状态复制。
 - 高命中短 extend 时 CP 的开销：可以考虑按新 token 数动态选择 CP 或 TP prefill。
 - decode 时 indexer 和 `wqkv_a` 仍在每卡全量计算，可以按 token 切分（不涉及权重读量），这也是 token-split decode 有可能占优的地方。
 

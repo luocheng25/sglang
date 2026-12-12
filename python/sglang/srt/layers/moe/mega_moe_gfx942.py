@@ -535,19 +535,20 @@ def _rows_replicated(forward_batch: Optional[ForwardBatch]) -> bool:
     return not is_cp_active(forward_batch)
 
 
-def _real_rows(moe, forward_batch, start: int, rows: int) -> Optional[torch.Tensor]:
-    """Device count of the rows of [start, start + rows) that are real tokens (None: all of them)."""
+def _real_rows(moe, forward_batch, start: int, rows: int) -> int | torch.Tensor | None:
+    """Count of the rows of [start, start + rows) that are real tokens: a host int under CP (a device tensor made from
+    it would be a synchronizing copy per layer), else the batch's device count (None: all of them)."""
     meta = getattr(forward_batch, "attn_cp_metadata", None) if forward_batch is not None else None
     actual = getattr(meta, "per_rank_actual_token", None)
     if actual is not None and not _rows_replicated(forward_batch):
-        return torch.tensor(int(actual[get_parallel().attn_cp_rank]), device=torch.cuda.current_device())
+        return int(actual[get_parallel().attn_cp_rank])
     non_padded, _ = moe.topk.routing_inputs()
     if non_padded is None:
         return None
     return (non_padded.to(torch.int64) - start).clamp(0, rows)
 
 
-def _route(moe, x: torch.Tensor, forward_batch, real: Optional[torch.Tensor]):
+def _route(moe, x: torch.Tensor, forward_batch, real: int | torch.Tensor | None):
     """(topk ids int32 [n, K], weights f32 [n, K]) of the rows, padding rows' ids -1."""
     n, k = x.shape[0], moe.top_k
     if n == 0:

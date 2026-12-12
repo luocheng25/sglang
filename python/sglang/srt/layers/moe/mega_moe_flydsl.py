@@ -143,6 +143,11 @@ def _ensure_mori_shmem() -> None:
 
 
 def build_mega_moe_experts_weights(layer) -> None:
+    from sglang.srt.layers.moe import mega_moe_gfx942
+
+    if mega_moe_gfx942.enabled():
+        mega_moe_gfx942.build_experts_weights(layer)
+        return
     if getattr(layer, "_mega_moe_weights_built", False):
         return
 
@@ -238,6 +243,10 @@ def _swap_layer_weights(mega, layer) -> None:
 def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool:
     if not get_moe_a2a_backend().is_megamoe():
         return False
+    from sglang.srt.layers.moe import mega_moe_gfx942
+
+    if mega_moe_gfx942.enabled():
+        return mega_moe_gfx942.should_use(moe)
     if not getattr(moe.experts, "_mega_moe_weights_built", False):
         return False
     if get_is_capture_mode():
@@ -256,6 +265,10 @@ def forward_mega_moe(
     forward_batch: ForwardBatch | None = None,
     input_ids_global: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    from sglang.srt.layers.moe import mega_moe_gfx942
+
+    if mega_moe_gfx942.enabled():
+        return mega_moe_gfx942.forward(moe, hidden_states, forward_batch)
     num_tokens = hidden_states.shape[0]
     overlap = _should_overlap_shared_and_routed(moe, num_tokens)
     if overlap:

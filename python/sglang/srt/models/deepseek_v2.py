@@ -1004,6 +1004,11 @@ class DeepseekV2MoE(nn.Module):
                     self.shared_experts_weight_block_size = self.shared_experts.gate_up_proj.quant_method.quant_config.weight_block_size
 
         self.top_k = config.num_experts_per_tok
+        if _is_hip and getattr(self, "shared_experts", None) is not None:
+            from sglang.srt.layers.moe import mega_moe_gfx942
+
+            if mega_moe_gfx942.enabled():
+                mega_moe_gfx942.bind_parent(self)
 
         if (
             get_moe_a2a_backend().is_deepep()

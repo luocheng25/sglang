@@ -1,0 +1,37 @@
+diff --git a/aiter/configs/a16w4_flydsl_tuned_tiles.csv b/aiter/configs/a16w4_flydsl_tuned_tiles.csv
+index d346660c5..556614b41 100644
+--- a/aiter/configs/a16w4_flydsl_tuned_tiles.csv
++++ b/aiter/configs/a16w4_flydsl_tuned_tiles.csv
+@@ -23,3 +23,15 @@ mxfp4,5120,384,384,6,256,1,32,64,128,2,1,2
+ mxfp4,5120,384,384,6,1024,1,32,64,128,2,1,2
+ mxfp4,5120,384,384,6,2048,1,32,64,256,1,1,0
+ mxfp4,5120,384,384,6,4096,1,32,64,256,1,1,0
++mxfp4,7168,384,384,6,1,1,16,64,128,4,1,2
++mxfp4,7168,384,384,6,2,1,16,64,128,4,1,2
++mxfp4,7168,384,384,6,4,1,16,64,128,2,1,2
++mxfp4,7168,384,384,6,8,1,16,64,128,2,1,2
++mxfp4,7168,384,384,6,16,1,16,64,128,2,1,2
++mxfp4,7168,384,384,6,32,1,16,64,128,2,1,2
++mxfp4,7168,384,384,6,64,1,16,64,128,2,1,2
++mxfp4,7168,384,384,6,128,1,16,64,128,2,1,2
++mxfp4,7168,384,384,6,256,1,32,64,128,2,1,2
++mxfp4,7168,384,384,6,1024,1,32,64,128,2,1,2
++mxfp4,7168,384,384,6,2048,1,32,64,256,1,1,0
++mxfp4,7168,384,384,6,4096,1,32,64,256,1,1,0
+diff --git a/aiter/fused_moe.py b/aiter/fused_moe.py
+index 04278b218..dd50c807e 100644
+--- a/aiter/fused_moe.py
++++ b/aiter/fused_moe.py
+@@ -1543,6 +1543,12 @@ def _fused_moe_impl(
+                 os.environ.get("AITER_GFX942_DSV41_A16WMIX_TP8EP1", "0") == "1"
+                 and (model_dim, inter_dim, E, topk) == (5120, 384, 384, 6)
+             )
++            or (
++                # DSV4-Pro TP8/EP1; the sglang loader applies the matching
++                # exact preshuffle behind the same env.
++                os.environ.get("AITER_GFX942_DSV4_PRO_A16WMIX", "0") == "1"
++                and (model_dim, inter_dim, E, topk) == (7168, 384, 384, 6)
++            )
+         )
+         and activation == ActivationType.Silu
+         and quant_type == QuantType.per_1x32

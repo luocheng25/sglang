@@ -1,0 +1,20 @@
+This folder is licensed under the Apache License, Version 2.0 (see ../LICENSE).
+
+setup/patches/ contains modifications to third-party projects. Each patch is
+distributed under the license of the project it modifies:
+
+  sglang-0001-*.patch, sglang-dev-0001-*.patch
+      SGLang  https://github.com/sgl-project/sglang (fork: https://github.com/AFDEAPAC/sglang)
+      Apache License 2.0, Copyright SGLang Team
+
+  aiter-0001-*.patch
+      AITER   https://github.com/ROCm/aiter (fork: https://github.com/AFDEAPAC/aiter)
+      MIT License, Copyright (c) Advanced Micro Devices, Inc.
+
+setup/setup_env.sh downloads and builds the projects above and
+fast-hadamard-transform (https://github.com/jeffdaily/fast-hadamard-transform, BSD 3-Clause);
+they are not redistributed here.
+
+gen_dataset.py downloads the WikiText-103 dataset (Salesforce/wikitext,
+CC BY-SA 3.0) at run time; generated prompt files and the tokenized corpus are
+not committed.

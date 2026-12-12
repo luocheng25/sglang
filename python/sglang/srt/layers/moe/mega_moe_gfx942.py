@@ -1,0 +1,522 @@
+# Copyright 2023-2024 SGLang Team
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+"""MegaMoE on gfx942 for DeepSeek-V4.1 behind the ``megamoe`` a2a backend.
+
+``SGLANG_GFX942_MEGA_MOE`` (with ``--moe-a2a-backend megamoe`` and ``SGLANG_AMD_USE_FLYDSL_MEGA_MOE=1``):
+
+* ``tp``: aiter ``MegaMoeTPGfx942`` (``comm_mode="ag_rs"``): every rank holds every expert and 1/W of the
+  intermediate dim (``--ep-size 1``, kept by ``_a2a_ep_size``); the shared expert runs inside the layer as the last
+  routing column (id E, weight 1). Every rank passes the same number of rows, padding rows routed to -1.
+* ``ep``: aiter ``MegaMoEGfx942``: every rank holds E/W experts at the full intermediate dim (``--ep-size`` = TP);
+  the (replicated) shared expert runs beside it on the rank's rows. One instance serves every layer
+  (``bind_weights``).
+
+The MoE input is this rank's own rows under prefill context parallelism (each CP rank an equal, padded interleave
+shard) and under DP attention; with attention TP 1 and no DP (decode and non-CP extends under prefill CP) every
+rank holds all rows: each rank runs its contiguous share and the outputs are all-gathered back.
+
+The kernels come from two other aiter trees, ``$SGLANG_MEGA_TP_AITER_SRC`` and ``$SGLANG_MEGA_EP_AITER_SRC``, whose
+``aiter/ops/flydsl`` packages are imported next to the installed aiter as ``_sgl_mega_tp`` / ``_sgl_mega_ep``
+(``aiter.ops.flydsl.`` in their sources renamed; modules byte-identical to the installed ones shared). Both need
+FlyDSL 0.5.3.
+"""
+
+from __future__ import annotations
+
+import importlib
+import importlib.abc
+import importlib.util
+import logging
+import os
+import re
+import sys
+import weakref
+from pathlib import Path
+from typing import TYPE_CHECKING, Optional
+
+import torch
+
+from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_parallel
+
+if TYPE_CHECKING:
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+
+logger = logging.getLogger(__name__)
+
+MODES = ("", "tp", "ep")
+TP_PACKAGE, EP_PACKAGE = "_sgl_mega_tp", "_sgl_mega_ep"
+# Modules each tree contributes even where the installed aiter has a byte-identical file.
+_TP_OWN = re.compile(r"mega_moe_tp(_gfx942)?|kernels\.mega_moe_tp(_gfx942)?(\.[\w.]+)?")
+_EP_OWN = re.compile(r"kernels\.mega_moe_gfx942(\.[\w.]+)?")
+# Rows per rank of one forward (TP: max_local_tokens, EP: max_tok_per_rank) when the env leaves it 0.
+_DEFAULT_LOCAL_TOKENS = 8192
+
+_LOADED: dict = {}
+_EP_STATE: dict = {}
+
+
+def mode() -> str:
+    value = envs.SGLANG_GFX942_MEGA_MOE.get().lower()
+    if value not in MODES:
+        raise ValueError(f"SGLANG_GFX942_MEGA_MOE={value!r}: expected one of {MODES}")
+    return value
+
+
+def enabled() -> bool:
+    return mode() != ""
+
+
+class _TreeLoader(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    """Imports ``<package>.<name>`` from another aiter tree's ``aiter/ops/flydsl`` (``src``): its modules with
+    ``aiter.ops.flydsl.`` renamed to ``<package>.``, except those byte-identical to the installed tree's (``tree``)
+    and not ``own``, which are aliases of the installed modules (sharing their state). The package itself is empty:
+    the tree's ``aiter/ops/flydsl/__init__.py`` (MoE registration) does not run. ``stubs``: modules (relative names)
+    replaced by placeholders whose names raise when called, for paths the layer never takes (gfx950 only) whose
+    imports reach outside ``aiter/ops/flydsl``."""
+
+    def __init__(self, package: str, src: Path, tree: Path, own: re.Pattern, stubs=None, extra=()):
+        self.package, self.src, self.tree, self.own = package, src, tree, own
+        self.stubs = dict(stubs or {})
+        # Modules outside aiter/ops/flydsl the tree needs newer than the installed aiter's: served from the tree as
+        # <package>._ext_<dotted name> (absolute imports of them renamed in every module this loader runs).
+        self.extra = {
+            "_ext_" + name.replace(".", "_"): (name, src.parents[2].joinpath(*name.split(".")).with_suffix(".py"))
+            for name in extra
+        }
+        self.aliases: dict = {}
+        self.specs: dict = {}
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname != self.package and not fullname.startswith(self.package + "."):
+            return None
+        rel = fullname[len(self.package) + 1 :]
+        if rel in self.stubs:
+            return importlib.util.spec_from_loader(fullname, self)
+        if rel in self.extra:
+            return importlib.util.spec_from_file_location(fullname, self.extra[rel][1], loader=self)
+        base = self.src.joinpath(*rel.split(".")) if rel else self.src
+        make = importlib.util.spec_from_file_location
+        if (base / "__init__.py").is_file():
+            return make(
+                fullname,
+                base / "__init__.py",
+                loader=self,
+                submodule_search_locations=[str(base)],
+            )
+        file = base.with_suffix(".py")
+        if not file.is_file():
+            return None
+        mine = self.tree.joinpath(*rel.split(".")).with_suffix(".py")
+        if (
+            mine.is_file()
+            and mine.read_bytes() == file.read_bytes()
+            and not self.own.fullmatch(rel)
+        ):
+            self.aliases[fullname] = "aiter.ops.flydsl." + rel
+        return make(fullname, file, loader=self)
+
+    def create_module(self, spec):
+        if spec.name not in self.aliases:
+            return None
+        module = importlib.import_module(self.aliases[spec.name])
+        self.specs[spec.name] = module.__spec__
+        return module
+
+    def exec_module(self, module):
+        name = module.__spec__.name
+        rel = name[len(self.package) + 1 :]
+        if rel in self.stubs:
+            for attr in self.stubs[rel]:
+                setattr(module, attr, _unavailable(f"{name}.{attr}"))
+        elif name in self.aliases:
+            module.__spec__ = self.specs[name]
+        elif name != self.package:
+            file = module.__spec__.origin
+            text = Path(file).read_text(encoding="utf-8")
+            for rel_name, (dotted, _) in self.extra.items():
+                text = re.sub(rf"\b{re.escape(dotted)}\b", f"{self.package}.{rel_name}", text)
+            source = re.sub(r"\baiter\.ops\.flydsl\.", self.package + ".", text)
+            # dont_inherit: this file's `from __future__ import annotations` must not turn the tree's annotations
+            # (FlyDSL struct fields) into strings.
+            code = compile(source, file, "exec", dont_inherit=True)
+            exec(code, module.__dict__)  # noqa: S102 (that tree's file)
+
+
+def _unavailable(name: str):
+    def fail(*args, **kwargs):
+        raise RuntimeError(f"{name}: not available in SGLang's gfx942 MegaMoE import (a gfx950-only path)")
+
+    return fail
+
+
+def _import_from_tree(package: str, env: str, own: re.Pattern, module: str, stubs=None, extra=()):
+    if package not in _LOADED:
+        src = os.environ.get(env, "")
+        if not src or not (Path(src) / "aiter" / "ops" / "flydsl").is_dir():
+            raise RuntimeError(
+                f"SGLANG_GFX942_MEGA_MOE={mode()} needs {env} to point at an aiter tree with the kernels "
+                f"(got {src!r})"
+            )
+        import aiter.ops.flydsl as installed
+
+        loader = _TreeLoader(
+            package,
+            Path(src) / "aiter" / "ops" / "flydsl",
+            Path(installed.__file__).parent,
+            own,
+            stubs,
+            extra,
+        )
+        sys.meta_path.insert(0, loader)
+        _LOADED[package] = loader
+        logger.info("MegaMoE gfx942: %s imported from %s", package, src)
+    return importlib.import_module(f"{package}.{module}")
+
+
+def load_tp():
+    """``MegaMoeTPGfx942`` / ``MegaMoeTPConfig`` of ``$SGLANG_MEGA_TP_AITER_SRC``."""
+    _patch_custom_all_gatherv()
+    # mega_moe_tp.py (gfx950, imported for MegaMoeTPConfig) takes its big-M engine from aiter.ops.communication.
+    stubs = {"kernels.mega_moe_tp.bigm_compute": ("MegaMoeTPBigM", "_kcopy")}
+    # gemm_kernels.py (the shared expert's FP8 GEMM) needs these newer than the installed aiter's.
+    extra = ("aiter.utility.graph_alloc", "aiter.jit.utils.hip_runtime")
+    return _import_from_tree(
+        TP_PACKAGE, "SGLANG_MEGA_TP_AITER_SRC", _TP_OWN, "mega_moe_tp_gfx942", stubs, extra
+    )
+
+
+def load_ep():
+    """``MegaMoEGfx942`` of ``$SGLANG_MEGA_EP_AITER_SRC``."""
+    return _import_from_tree(
+        EP_PACKAGE, "SGLANG_MEGA_EP_AITER_SRC", _EP_OWN, "kernels.mega_moe_gfx942.mega_moe"
+    )
+
+
+def _patch_custom_all_gatherv() -> None:
+    # The TP layer's fallback all-gather tries aiter's CustomAllreduce.custom_all_gatherv first and takes RCCL where
+    # it returns None; older aiter trees (the installed one) have no such method.
+    from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
+
+    if not hasattr(CustomAllreduce, "custom_all_gatherv"):
+        CustomAllreduce.custom_all_gatherv = lambda self, tensors: None
+
+
+def _tp_group():
+    from sglang.srt.distributed import get_tp_group
+
+    return get_tp_group()
+
+
+def _max_local_tokens() -> int:
+    return envs.SGLANG_GFX942_MEGA_MOE_MAX_LOCAL_TOKENS.get() or _DEFAULT_LOCAL_TOKENS
+
+
+def bind_parent(moe: DeepseekV2MoE) -> None:
+    """Let the experts' weight building reach the layer's shared expert (TP runs it inside the kernel)."""
+    moe.experts._gfx942_mega_parent = weakref.ref(moe)
+
+
+def _view(t: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    return t if t.dtype == dtype else t.view(dtype)
+
+
+def _scale_param(layer, name: str) -> torch.Tensor:
+    scale = getattr(layer, name, None)
+    if scale is None:
+        scale = getattr(layer, name + "_inv", None)
+    if scale is None:
+        raise AttributeError(f"MegaMoE gfx942: expert weight scale {name} is missing")
+    return scale.data
+
+
+def _e8m0(scale: torch.Tensor) -> torch.Tensor:
+    """E8M0 codes of a power-of-two scale tensor (E8M0 / uint8 as is, floats by their exponent)."""
+    if scale.dtype in (torch.uint8, torch.float8_e8m0fnu):
+        return _view(scale, torch.float8_e8m0fnu)
+    mant, exp = torch.frexp(scale.float())
+    if not bool(((mant == 0.5) | (scale == 0)).all()):
+        raise ValueError("MegaMoE gfx942: a shared-expert block scale is not a power of two")
+    codes = (exp.to(torch.int32) - 1 + 127).clamp(0, 254).to(torch.uint8)
+    return codes.view(torch.float8_e8m0fnu)
+
+
+def _release(*params) -> None:
+    for p in params:
+        if p is not None:
+            p.data = p.data.new_empty((0,))
+
+
+def _shared_slices(moe, rank: int, world: int):
+    """This rank's 1/W of the replicated shared expert for the TP layer: FP8 ``shared_w1`` [2I/W, H] (gate rows, then
+    up rows), ``shared_w2`` [H, I/W] and their 32x32 E8M0 block scales (the checkpoint's)."""
+    mlp = moe.shared_experts
+    gate_up, down = mlp.gate_up_proj, mlp.down_proj
+    w1, w2 = gate_up.weight.data, down.weight.data
+    s1 = _scale_param(gate_up, "weight_scale")
+    s2 = _scale_param(down, "weight_scale")
+    if w1.dim() != 2 or w1.stride(1) != 1 or w2.stride(1) != 1:
+        raise ValueError(
+            "MegaMoE gfx942 tp: the shared expert must still be in the checkpoint's row-major FP8 layout "
+            f"when the routed experts are built (gate_up {tuple(w1.shape)} strides {w1.stride()})"
+        )
+    n2, hidden = w1.shape
+    inter = n2 // 2
+    if inter % world or (inter // world) % 32:
+        raise ValueError(f"MegaMoE gfx942 tp: shared intermediate {inter} does not split into 32-row blocks / {world}")
+    part, blk = inter // world, (inter // world) // 32
+    rows = torch.cat([w1[rank * part : (rank + 1) * part], w1[inter + rank * part : inter + (rank + 1) * part]])
+    srows = torch.cat(
+        [
+            s1[rank * blk : (rank + 1) * blk],
+            s1[inter // 32 + rank * blk : inter // 32 + (rank + 1) * blk],
+        ]
+    )
+    cols = w2[:, rank * part : (rank + 1) * part]
+    scols = s2[:, rank * blk : (rank + 1) * blk]
+    return {
+        "shared_w1": rows.contiguous(),
+        "shared_w1_scale": _e8m0(srows.contiguous()),
+        "shared_w2": cols.contiguous(),
+        "shared_w2_scale": _e8m0(scols.contiguous()),
+    }
+
+
+def build_experts_weights(layer) -> None:
+    """Convert one MoE layer's packed MXFP4 experts (``fp8.py`` hands them unshuffled) into the selected kernel's
+    form and release the originals; collective in layer order on every rank."""
+    if getattr(layer, "_mega_moe_weights_built", False):
+        return
+    if mode() == "tp":
+        _build_tp(layer)
+    else:
+        _build_ep(layer)
+    layer._mega_moe_weights_built = True
+
+
+def _build_tp(layer) -> None:
+    from aiter.ops.shuffle import shuffle_weight
+    from aiter.utility.fp4_utils import e8m0_shuffle
+
+    tp = load_tp()
+    parent = getattr(layer, "_gfx942_mega_parent", None)
+    moe = parent() if parent is not None else None
+    if moe is None or moe.shared_experts is None:
+        raise RuntimeError("MegaMoE gfx942 tp: the DeepSeek-V4.1 layer's shared expert is required")
+    group = _tp_group()
+    rank, world = group.rank_in_group, group.world_size
+    w13, w2 = layer.w13_weight.data, layer.w2_weight.data
+    experts, n13, half_h = w13.shape
+    inter, hidden = n13 // 2, half_h * 2
+    s13 = _view(_scale_param(layer, "w13_weight_scale"), torch.float8_e8m0fnu)
+    s2 = _view(_scale_param(layer, "w2_weight_scale"), torch.float8_e8m0fnu)
+    weights = {
+        "w1": shuffle_weight(_view(w13, torch.uint8), layout=(16, 16)),
+        "w1_scale": e8m0_shuffle(s13.reshape(experts * n13, -1)),
+        "w2": shuffle_weight(_view(w2, torch.uint8), layout=(16, 16)),
+        "w2_scale": e8m0_shuffle(s2.reshape(experts * hidden, -1)),
+    }
+    weights.update(_shared_slices(moe, rank, world))
+    cfg = tp.MegaMoeTPConfig(
+        rank=rank,
+        world_size=world,
+        model_dim=hidden,
+        inter_dim=inter,
+        experts=experts,
+        topk=moe.top_k,
+        swiglu_limit=float(getattr(moe.config, "swiglu_limit", 0.0) or 0.0) or None,
+        comm_mode="ag_rs",
+        max_local_tokens=_max_local_tokens(),
+    )
+    layer._gfx942_mega_tp = tp.MegaMoeTPGfx942(
+        cfg,
+        **weights,
+        group=group.device_group,
+        cpu_group=group.cpu_group,
+        device=w13.device,
+    )
+    del weights
+    _release(layer.w13_weight, layer.w2_weight, getattr(layer, "w13_weight_scale_inv", None))
+    _release(getattr(layer, "w13_weight_scale", None), getattr(layer, "w2_weight_scale", None))
+    _release(getattr(layer, "w2_weight_scale_inv", None))
+
+
+def _build_ep(layer) -> None:
+    from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
+
+    from sglang.srt.layers.moe.mega_moe_flydsl import _ensure_mori_shmem
+
+    ep = load_ep()
+    w13, w2 = layer.w13_weight.data, layer.w2_weight.data
+    local = w13.shape[0]
+    s13 = _scale_param(layer, "w13_weight_scale")
+    s2 = _scale_param(layer, "w2_weight_scale")
+    fp4, e8m0 = torch.float4_e2m1fn_x2, torch.float8_e8m0fnu
+    prepared = ep.MegaMoEGfx942.prepare_weights(
+        shuffle_weight_a16w4(_view(w13, fp4), 16, False),
+        shuffle_scale_a16w4(_view(s13, e8m0).reshape(-1, s13.shape[-1]), local, False),
+        shuffle_weight_a16w4(_view(w2, fp4), 16, False),
+        shuffle_scale_a16w4(_view(s2, e8m0).reshape(-1, s2.shape[-1]), local, False),
+    )
+    layer._gfx942_mega_ep_weights = tuple(t.contiguous() for t in prepared)
+    _release(layer.w13_weight, layer.w2_weight, getattr(layer, "w13_weight_scale_inv", None))
+    _release(getattr(layer, "w13_weight_scale", None), getattr(layer, "w2_weight_scale", None))
+    _release(getattr(layer, "w2_weight_scale_inv", None))
+    if "layer" not in _EP_STATE:
+        # One instance for every layer, built (collective) on the first layer's weights.
+        parallel = get_parallel()
+        _ensure_mori_shmem()
+        parent = getattr(layer, "_gfx942_mega_parent", None)
+        moe = parent() if parent is not None else None
+        config = moe.config if moe is not None else None
+        small = envs.SGLANG_GFX942_MEGA_EP_SMALL_M.get()
+        _EP_STATE["layer"] = ep.MegaMoEGfx942(
+            rank=parallel.moe_ep_rank,
+            world_size=parallel.moe_ep_size,
+            model_dim=w13.shape[2] * 2,
+            inter_dim=w13.shape[1] // 2,
+            experts=local * parallel.moe_ep_size,
+            topk=config.num_experts_per_tok if config is not None else 6,
+            w1=layer._gfx942_mega_ep_weights[0],
+            w1_scale=layer._gfx942_mega_ep_weights[1],
+            w2=layer._gfx942_mega_ep_weights[2],
+            w2_scale=layer._gfx942_mega_ep_weights[3],
+            max_tok_per_rank=_max_local_tokens(),
+            swiglu_limit=float(getattr(config, "swiglu_limit", 0.0) or 0.0) if config is not None else 0.0,
+            small_m_mtprs=(small,) if small > 0 else (),
+            x_quant=envs.SGLANG_GFX942_MEGA_EP_X_QUANT.get(),
+        )
+        logger.info(
+            "MegaMoE gfx942 ep: EP%d instance, max_tok_per_rank=%d, small_M up to %d rows",
+            parallel.moe_ep_size,
+            _max_local_tokens(),
+            small,
+        )
+
+
+def should_use(moe: DeepseekV2MoE) -> bool:
+    return getattr(moe.experts, "_mega_moe_weights_built", False)
+
+
+def _rows_replicated(forward_batch: Optional[ForwardBatch]) -> bool:
+    """Whether every rank of the TP group holds the same MoE rows (decode or a non-CP extend at attention TP 1)."""
+    parallel = get_parallel()
+    if parallel.tp_size == 1 or parallel.attn_dp_size > 1 or parallel.attn_tp_size > 1:
+        return False
+    if forward_batch is None:
+        return True
+    from sglang.srt.layers.cp.utils import is_cp_active
+
+    return not is_cp_active(forward_batch)
+
+
+def _real_rows(moe, forward_batch, start: int, rows: int) -> Optional[torch.Tensor]:
+    """Device count of the rows of [start, start + rows) that are real tokens (None: all of them)."""
+    meta = getattr(forward_batch, "attn_cp_metadata", None) if forward_batch is not None else None
+    actual = getattr(meta, "per_rank_actual_token", None)
+    if actual is not None and not _rows_replicated(forward_batch):
+        return torch.tensor(int(actual[get_parallel().attn_cp_rank]), device=torch.cuda.current_device())
+    non_padded, _ = moe.topk.routing_inputs()
+    if non_padded is None:
+        return None
+    return (non_padded.to(torch.int64) - start).clamp(0, rows)
+
+
+def _route(moe, x: torch.Tensor, forward_batch, real: Optional[torch.Tensor]):
+    """(topk ids int32 [n, K], weights f32 [n, K]) of the rows, padding rows' ids -1."""
+    n, k = x.shape[0], moe.top_k
+    if n == 0:
+        return (
+            x.new_empty((0, k), dtype=torch.int32),
+            x.new_empty((0, k), dtype=torch.float32),
+        )
+    logits = moe.gate(x, forward_batch=forward_batch)
+    out = moe.topk(x, logits)
+    ids = out.topk_ids.to(torch.int32)
+    weights = out.topk_weights.to(torch.float32)
+    if real is not None:
+        pad = torch.arange(n, device=x.device) >= real
+        ids = ids.masked_fill(pad.unsqueeze(1), -1)
+    return ids, weights
+
+
+def forward(
+    moe: DeepseekV2MoE,
+    hidden_states: torch.Tensor,
+    forward_batch: Optional[ForwardBatch] = None,
+) -> torch.Tensor:
+    group = _tp_group()
+    rank, world = group.rank_in_group, group.world_size
+    total, hidden = hidden_states.shape
+    split = _rows_replicated(forward_batch)
+    if split:
+        per = -(-total // world)
+        start = min(rank * per, total)
+        x = hidden_states[start : min(start + per, total)]
+    else:
+        per, start, x = total, 0, hidden_states
+    real = _real_rows(moe, forward_batch, start, x.shape[0])
+    ids, weights = _route(moe, x, forward_batch, real)
+    if not moe.routed_scaling_factor_fused_in_topk:
+        weights = weights * moe.routed_scaling_factor
+    if mode() == "tp":
+        y = _forward_tp(moe, x, ids, weights, per)
+    else:
+        y = _forward_ep(moe, x, ids, weights, per)
+    if not split:
+        return y
+    out = hidden_states.new_empty((world * per, hidden))
+    group.all_gather_into_tensor(out, y)
+    return out[:total]
+
+
+def _forward_tp(moe, x, ids, weights, per: int) -> torch.Tensor:
+    """[per, H]: this rank's rows (padded to ``per``) through the TP layer, the shared expert as column E."""
+    layer = moe.experts._gfx942_mega_tp
+    n, k = ids.shape
+    e = moe.experts.num_experts
+    route = torch.full((per, k + 1), -1, dtype=torch.int32, device=x.device)
+    wts = torch.zeros((per, k + 1), dtype=torch.float32, device=x.device)
+    route[:n, :k] = ids
+    route[:n, k] = torch.where(ids[:, 0] >= 0, e, -1)
+    wts[:n, :k] = weights
+    wts[:n, k] = 1.0
+    if n == per:
+        rows = x.contiguous()
+    else:
+        rows = x.new_zeros((per, x.shape[1]))
+        rows[:n] = x
+    # out=: without it the result can be a view of the layer's buffer, which the next layer's call overwrites.
+    return layer.forward(rows, wts, route, out=torch.empty_like(rows))
+
+
+def _forward_ep(moe, x, ids, weights, per: int) -> torch.Tensor:
+    """[per, H]: this rank's rows through the EP layer plus the replicated shared expert, padded to ``per``."""
+    layer = _EP_STATE["layer"]
+    layer.bind_weights(*moe.experts._gfx942_mega_ep_weights)
+    n = x.shape[0]
+    if n == 0:
+        rows = x.new_zeros((1, x.shape[1]))
+        ids = torch.full((1, ids.shape[1]), -1, dtype=torch.int32, device=x.device)
+        weights = torch.zeros((1, ids.shape[1]), dtype=torch.float32, device=x.device)
+    else:
+        rows = x.contiguous()
+    y = layer.forward(rows, weights.contiguous(), ids.contiguous(), max_tokens=per)[:n]
+    out = x.new_zeros((per, x.shape[1]))
+    out[:n] = y
+    shared = moe._forward_shared_experts(x)
+    if shared is not None:
+        out[:n] += shared
+    return out

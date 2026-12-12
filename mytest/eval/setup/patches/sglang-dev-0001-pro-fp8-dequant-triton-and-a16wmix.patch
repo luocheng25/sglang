@@ -1,0 +1,34 @@
+diff --git a/python/sglang/srt/layers/quantization/fp8.py b/python/sglang/srt/layers/quantization/fp8.py
+index 2ad1db4ee3..a68f0925d6 100644
+--- a/python/sglang/srt/layers/quantization/fp8.py
++++ b/python/sglang/srt/layers/quantization/fp8.py
+@@ -515,7 +515,13 @@ class Fp8Config(QuantizationConfig):
+             fp8_method = Fp8MoEMethod(self)
+ 
+             if self.is_fp4_experts and self.dequant_fp4_to_fp8:
+-                assert get_moe_runner_backend().is_auto(), (
++                # Triton also accepted: the dequant branch skips the aiter shuffle
++                # for non-aiter runners, and the Triton runner applies swiglu_limit
++                # (aiter's fp8 block-scale asm 1-stage / CK 2-stage paths drop it).
++                assert (
++                    get_moe_runner_backend().is_auto()
++                    or get_moe_runner_backend().is_triton()
++                ), (
+                     f"{get_moe_runner_backend()} is not compatible with SGLANG_DSV4_FP4_DEQUANT=1"
+                 )
+                 return fp8_method
+@@ -1997,6 +2003,14 @@ class Fp8MoEMethod(FusedMoEMethodBase):
+                     and w13_shape[1:] == (576, 2560)
+                     and w2_shape[1:] == (5120, 144)
+                 )
++                or (
++                    # DSV4-Pro TP8/EP1: hidden 7168, intermediate 3072/8 = 384
++                    # (already 128-aligned, no pad). Must match aiter's
++                    # A16WMIX dispatch gate behind the same env.
++                    get_bool_env_var("AITER_GFX942_DSV4_PRO_A16WMIX", "false")
++                    and w13_shape[1:] == (768, 3584)
++                    and w2_shape[1:] == (7168, 192)
++                )
+             )
+         )
+         gfx942_exact_native_a16w4 = gfx942_exact_native_a16w4_ep1

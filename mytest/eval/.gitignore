@@ -1,0 +1,17 @@
+# run-time output of the scripts
+/logs/
+/results/
+/backup/
+/data/
+/data_*/
+/pd_split/logs/
+/pd_split/results/
+/pd_split/backup/
+/pd_split/status.txt
+*.log
+*.jsonl
+# tokenized corpus cache written by gen_dataset.py
+.corpus_ids*.json
+# python
+__pycache__/
+*.pyc

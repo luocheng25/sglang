@@ -1610,6 +1610,13 @@ def _a2a_backend_overrides(view: Any) -> dict:
 @register_post_process
 def _a2a_ep_size(view: Any) -> dict:
     if view.moe_a2a_backend in _A2A_EP_SPANNING_BACKENDS:
+        if view.moe_a2a_backend == "megamoe":
+            from sglang.srt.environ import envs
+
+            if envs.SGLANG_GFX942_MEGA_MOE.get().lower() == "tp":
+                # gfx942 MegaMoE TP (layers/moe/mega_moe_gfx942.py) shards the intermediate dim of every expert:
+                # --ep-size stays as given.
+                return {}
         if view.ep_size != view.tp_size:
             logger.info(
                 f"{view.moe_a2a_backend} MoE is enabled. The expert parallel size "

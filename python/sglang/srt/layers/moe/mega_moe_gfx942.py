@@ -24,7 +24,10 @@
 
 The MoE input is this rank's own rows under prefill context parallelism (each CP rank an equal, padded interleave
 shard) and under DP attention; with attention TP 1 and no DP (decode and non-CP extends under prefill CP) every
-rank holds all rows: each rank runs its contiguous share and the outputs are all-gathered back.
+rank holds all rows: each rank runs its contiguous share and the outputs are all-gathered back. With
+``SGLANG_GFX942_MEGA_TP_DECODE_AR`` (tp) those replicated rows instead go whole into a second instance of the layer
+in ``comm_mode="ar"`` (every rank the same rows, every rank the whole output), which borrows the ag_rs instance's
+routed weights.
 
 The kernels come from two other aiter trees, ``$SGLANG_MEGA_TP_AITER_SRC`` and ``$SGLANG_MEGA_EP_AITER_SRC``, whose
 ``aiter/ops/flydsl`` packages are imported next to the installed aiter as ``_sgl_mega_tp`` / ``_sgl_mega_ep``
@@ -63,9 +66,12 @@ _TP_OWN = re.compile(r"mega_moe_tp(_gfx942)?|kernels\.mega_moe_tp(_gfx942)?(\.[\
 _EP_OWN = re.compile(r"kernels\.mega_moe_gfx942(\.[\w.]+)?")
 # Rows per rank of one forward (TP: max_local_tokens, EP: max_tok_per_rank) when the env leaves it 0.
 _DEFAULT_LOCAL_TOKENS = 8192
+# The ar instance's max_local_tokens (replicated rows / world): decode batches up to 4x this take it.
+_AR_LOCAL_TOKENS = 256
 
 _LOADED: dict = {}
 _EP_STATE: dict = {}
+_TP_AR_LOGGED = False
 
 
 def mode() -> str:
@@ -347,10 +353,50 @@ def _build_tp(layer) -> None:
         cpu_group=group.cpu_group,
         device=w13.device,
     )
+    if envs.SGLANG_GFX942_MEGA_TP_DECODE_AR.get():
+        layer._gfx942_mega_tp_ar = _build_tp_ar(tp, cfg, weights, layer._gfx942_mega_tp, group, w13.device)
     del weights
     _release(layer.w13_weight, layer.w2_weight, getattr(layer, "w13_weight_scale_inv", None))
     _release(getattr(layer, "w13_weight_scale", None), getattr(layer, "w2_weight_scale", None))
     _release(getattr(layer, "w2_weight_scale_inv", None))
+
+
+def _build_tp_ar(tp, cfg, weights, dp_layer, group, device):
+    """The layer again in comm_mode "ar" for replicated rows: every rank passes all rows and gets the whole output.
+    The routed weights convert the same in both modes (ar only appends the shared expert's tail to w2_scale), so the
+    ar instance takes the ag_rs instance's tensors and the copy it converted is dropped."""
+    import dataclasses
+
+    ar = tp.MegaMoeTPGfx942(
+        dataclasses.replace(cfg, comm_mode="ar", max_local_tokens=_AR_LOCAL_TOKENS),
+        **weights,
+        group=group.device_group,
+        cpu_group=group.cpu_group,
+        device=device,
+    )
+    mine, theirs = ar._weights, dp_layer._weights
+    shared = {}
+    for name in ("w1", "w1_delta", "w1_scale", "w2", "w2_delta"):
+        a, b = getattr(mine, name), getattr(theirs, name)
+        same = (a is None and b is None) or (
+            a is not None
+            and b is not None
+            and a.shape == b.shape
+            and a.dtype == b.dtype
+            and torch.equal(a, b)
+        )
+        if not same:
+            raise RuntimeError(f"MegaMoE gfx942 tp: the ar layer's {name} differs from the ag_rs layer's")
+        shared[name] = b
+    ar._weights = dataclasses.replace(mine, **shared)
+    global _TP_AR_LOGGED
+    if not _TP_AR_LOGGED:
+        _TP_AR_LOGGED = True
+        logger.info(
+            "MegaMoE gfx942 tp: replicated rows (decode) up to %d go whole into a comm_mode ar instance",
+            _AR_LOCAL_TOKENS * cfg.world_size,
+        )
+    return ar
 
 
 def _build_ep(layer) -> None:
@@ -461,6 +507,14 @@ def forward(
     rank, world = group.rank_in_group, group.world_size
     total, hidden = hidden_states.shape
     split = _rows_replicated(forward_batch)
+    ar = getattr(moe.experts, "_gfx942_mega_tp_ar", None)
+    if split and ar is not None and 0 < total <= _AR_LOCAL_TOKENS * world:
+        # Every rank passes the same rows and routing and gets the whole output, the same on every rank.
+        real = _real_rows(moe, forward_batch, 0, total)
+        ids, weights = _route(moe, hidden_states, forward_batch, real)
+        if not moe.routed_scaling_factor_fused_in_topk:
+            weights = weights * moe.routed_scaling_factor
+        return _forward_tp(moe, hidden_states, ids, weights, total, layer=ar)
     if split:
         per = -(-total // world)
         start = min(rank * per, total)
@@ -482,9 +536,10 @@ def forward(
     return out[:total]
 
 
-def _forward_tp(moe, x, ids, weights, per: int) -> torch.Tensor:
-    """[per, H]: this rank's rows (padded to ``per``) through the TP layer, the shared expert as column E."""
-    layer = moe.experts._gfx942_mega_tp
+def _forward_tp(moe, x, ids, weights, per: int, layer=None) -> torch.Tensor:
+    """[per, H]: these rows (padded to ``per``) through the TP layer (default the ag_rs one), the shared expert as
+    column E."""
+    layer = layer if layer is not None else moe.experts._gfx942_mega_tp
     n, k = ids.shape
     e = moe.experts.num_experts
     route = torch.full((per, k + 1), -1, dtype=torch.int32, device=x.device)

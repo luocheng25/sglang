@@ -4,6 +4,9 @@ replicated FP8 shared expert) against the FP32 reference of aiter's MegaMoE TP t
 over 4 GPUs (H 5120, 384 experts, top-6, I 2304, SwiGLU limit 10, routed scale 1.5).
 
   tp: MegaMoeTPGfx942 ag_rs, every rank its own M_r rows, routed experts + the shared expert (last column).
+  tp-ar: the same layer's comm_mode "ar" instance (SGLANG_GFX942_MEGA_TP_DECODE_AR: replicated decode rows, routed
+         weights borrowed from the ag_rs one): every rank all W x M_r rows; also checks that every rank's output is
+         bitwise the same.
   ep: MegaMoEGfx942 EP4 (96 experts per rank at the full I), routed experts only.
 
 Usage (GPUs 0-3 idle):  . mytest/env_dsv41.sh; python mytest/check_mega_moe_gfx942.py [--mode tp ep] [--tokens ...]
@@ -98,8 +101,9 @@ def worker(rank, world, port, args, results):
         config = SimpleNamespace(swiglu_limit=T.LIMIT, num_experts_per_tok=s.topk)
         rows = []
         for mode in args.mode:
-            os.environ["SGLANG_GFX942_MEGA_MOE"] = mode
-            if mode == "tp":
+            os.environ["SGLANG_GFX942_MEGA_MOE"] = "tp" if mode.startswith("tp") else mode
+            os.environ["SGLANG_GFX942_MEGA_TP_DECODE_AR"] = "1" if mode == "tp-ar" else "0"
+            if mode.startswith("tp"):
                 layer = SimpleNamespace(
                     w13_weight=_param(raw["w1"].clone()),
                     w13_weight_scale_inv=_param(raw["w1_scale"].clone()),
@@ -137,11 +141,13 @@ def worker(rank, world, port, args, results):
             layer._gfx942_mega_parent = lambda moe=moe: moe
             mm.build_experts_weights(layer)
             for m in args.tokens:
+                if mode == "tp-ar" and m > mm._AR_LOCAL_TOKENS:
+                    continue  # beyond the ar instance; forward() keeps such batches on ag_rs
                 x, tw, ids = T.make_inputs(SHAPE, world * m, seed=T.input_seed(SHAPE, m, 0), device=dev)
                 tw = tw.bfloat16().float()
                 if mode == "ep":
                     ids = torch.cat([ids[:, :-1], torch.full_like(ids[:, -1:], -1)], 1)
-                if mode == "tp":
+                if mode.startswith("tp"):
                     ref = T.reference_rank(SHAPE, raw, shared, x, tw, ids)
                 else:
                     # Its quantization points: x and the intermediate per 1 x 128 group of the full I, on this
@@ -167,6 +173,16 @@ def worker(rank, world, port, args, results):
                 k = s.topk
                 if mode == "tp":
                     y = mm._forward_tp(moe, x[mine], ids[mine, :k].contiguous(), tw[mine, :k].contiguous(), m)
+                elif mode == "tp-ar":
+                    y = mm._forward_tp(
+                        moe, x, ids[:, :k].contiguous(), tw[:, :k].contiguous(), world * m, layer=layer._gfx942_mega_tp_ar
+                    )
+                    ys = _gather_rows(y, group, world)
+                    same = all(torch.equal(ys[0], o) for o in ys[1:])
+                    torch.cuda.synchronize(dev)
+                    r = T.check(y, ref)
+                    rows.append({"mode": mode, "M_r": m, **r, "ok": r["ok"] and same, "bitwise": same})
+                    continue
                 else:
                     y = mm._forward_ep(moe, x[mine], ids[mine, :k].contiguous(), tw[mine, :k].contiguous(), m)
                 torch.cuda.synchronize(dev)
@@ -182,7 +198,7 @@ def worker(rank, world, port, args, results):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--mode", nargs="+", default=["tp", "ep"], choices=["tp", "ep"])
+    ap.add_argument("--mode", nargs="+", default=["tp", "ep"], choices=["tp", "tp-ar", "ep"])
     ap.add_argument("--tokens", nargs="+", type=int, default=[1, 4, 34, 256, 1024, 4096])
     args = ap.parse_args()
     world = 4
@@ -208,7 +224,7 @@ def main():
             failed |= not r["ok"]
             print(
                 f"rank {rank} {r['mode']} M_r {r['M_r']:5d}: calc_diff {r['calc_diff']:.2e} "
-                f"err/max {r['err_ratio']:.4f} {status}"
+                f"err/max {r['err_ratio']:.4f} {status}" + (f" bitwise-same={r['bitwise']}" if "bitwise" in r else "")
             )
     print("ALL OK" if not failed else "SOME CHECKS FAILED")
     sys.exit(1 if failed else 0)

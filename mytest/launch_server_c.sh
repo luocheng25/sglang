@@ -20,6 +20,7 @@
 #                          rank runs the whole decode batch on all 64 heads (attention weights replicated)
 #   RADIX (on) | off   GRAPH (decode_only) | off   OVERLAP (1) | 0
 #   MEGA_LOCAL_TOKENS (8192)  rows one rank passes to one MegaMoE call (SGLANG_GFX942_MEGA_MOE_MAX_LOCAL_TOKENS)
+#   MEGA_TP_DECODE_AR (1) | 0  MOE=tp: decode's replicated rows on the comm_mode "ar" layer instead of ag_rs + AG
 #   SGLANG_LAUNCHER_DRY_RUN=1 prints the command and environment without starting the server.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -83,6 +84,8 @@ export SGLANG_DSV41_DSPARK_SPEC_MOE_CONTEXT=0 SGLANG_DSV41_DSPARK_DRAFT_INT4=0 S
 MOE_ARGS=()
 if [[ "$MOE" != base ]]; then
   export SGLANG_AMD_USE_FLYDSL_MEGA_MOE=1 SGLANG_GFX942_MEGA_MOE="$MOE"
+  # tp: replicated decode rows on the layer's comm_mode "ar" instance (MEGA_TP_DECODE_AR=0: split into ag_rs + AG)
+  export SGLANG_GFX942_MEGA_TP_DECODE_AR="${MEGA_TP_DECODE_AR:-1}"
   export SGLANG_GFX942_MEGA_MOE_MAX_LOCAL_TOKENS="$MEGA_LOCAL_TOKENS"
   export MORI_SHMEM_HEAP_SIZE="${MORI_SHMEM_HEAP_SIZE:-16G}"
   MOE_ARGS=(--moe-a2a-backend megamoe)

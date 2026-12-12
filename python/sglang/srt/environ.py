@@ -1119,6 +1119,10 @@ class Envs:
     SGLANG_GFX942_MEGA_EP_SMALL_M = EnvInt(64)
     # EP: x's FP8 scales, per_1x128 or per_token.
     SGLANG_GFX942_MEGA_EP_X_QUANT = EnvStr("per_1x128")
+    # TP: replicated rows (decode under CP decode attention TP) on a second, comm_mode "ar" instance of each layer
+    # that shares the ag_rs one's routed weights; off: split those rows over the ranks into the ag_rs layer and
+    # all-gather the output.
+    SGLANG_GFX942_MEGA_TP_DECODE_AR = EnvBool(False)
     SGLANG_AITER_MEGA_EPLB_PREFILL_ONLY = EnvBool(False)
     SGLANG_AITER_MEGA_EPLB_FUSED_MAP_RECORD = EnvBool(False)
     # Above 8192 tokens of context, aiter's non-static workspace is large enough

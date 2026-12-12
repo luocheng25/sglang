@@ -21,7 +21,8 @@ export EXTRA_PYTHONPATH="${EXTRA_PYTHONPATH:-$VENV/flydsl053}"
 export FLYDSL_RUNTIME_CACHE_DIR="${FLYDSL_RUNTIME_CACHE_DIR:-$VENV/flydsl053_cache}"
 export PYTHONPATH="$EXTRA_PYTHONPATH:$PYTHONPATH"
 # MegaMoE trees loaded side by side with the base aiter (scheme C), and the FlyDSL / MORI they need.
-export SGLANG_MEGA_TP_AITER_SRC="${SGLANG_MEGA_TP_AITER_SRC:-/sgl-workspace/aiter-megatp}"
+# MegaMoE TP: luocheng/mega-tp-v41-tp4 M7 (7514d9211); M6 (6df8b82e2) in /sgl-workspace/aiter-megatp
+export SGLANG_MEGA_TP_AITER_SRC="${SGLANG_MEGA_TP_AITER_SRC:-/sgl-workspace/aiter-megatp-m7}"
 export SGLANG_MEGA_EP_AITER_SRC="${SGLANG_MEGA_EP_AITER_SRC:-/sgl-workspace/aiter-megaep}"
 export MODEL="${MODEL:-/data/models/DeepSeek-V4.1-Flash-1017}"
 unset _SP

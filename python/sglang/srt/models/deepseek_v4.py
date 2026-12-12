@@ -3786,6 +3786,11 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         # split-H path to aiter's mhc_post. The same call exists in
         # kernels/ops/layernorm/mhc.py but is gated on is_gfx95_supported(),
         # so on gfx942 it never runs.
+        if x.shape[0] == 0:
+            # Idle DP-attention rank: aiter's mhc_post launches a grid of x.shape[0]
+            # blocks, and a zero grid is hipErrorInvalidConfiguration (unchecked by aiter,
+            # so it surfaces at the next torch kernel). mhc.post guards the same way.
+            return torch.empty_like(residual)
         if _is_hip and not get_bool_env_var("SGLANG_DSV41_HIP_TORCH_MHC", "false"):
             try:
                 from aiter.ops.mhc import mhc_post as _aiter_mhc_post

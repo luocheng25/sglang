@@ -524,13 +524,15 @@ ag_rs 每层还要再加一次 sglang 的 all-gather（约 7–15 µs）。
 - 纯 decode：TPOT ×0.956（×0.929–0.986），c4 降 6–7%，c32 降 1–4%；output tok/s ×1.046。
 - 混合服务 c8：TPOT ×0.957（×0.950–0.973），output tok/s ×1.037（×1.019–1.050），TTFT P90 不变（×0.985–1.004）。
 - 高并发：32K c16 / c32、64K c16 的 TPOT ×0.966–0.974；c64 与 128K c16 的 TTFT 和 TPOT 此消彼长（如 32K c64：TTFT P90 19.53 → 27.98 s，TPOT 35.07 → 30.36 ms），output tok/s ×1.006–1.027。
-- 纯 prefill：不变（×1.000，×0.979–1.047）。
+- 纯 prefill：不变（×1.000，×0.979–1.047）。两次部署的 prefill 都走 ag_rs：interleave CP 下 ≥ 4 个新 token 的 extend 都按 token 切分，各卡的行不同，进不了 ar 实例（ar 只接各卡相同的行，且 ≤ 1024 行），所以这一组只是对照，差别是测量波动。prefill 也不适合用 ar：要先把各卡的行 all-gather 成相同的输入，输出又要发到每一卡，输出通信量是 reduce-scatter 的 4 倍。
 
 相对 TP8 + 调优，纯 decode 从 ×1.01–1.07 变为 ×0.95–1.06：c4–c8 领先 3–5%，c16 持平，c32 仍慢 3–6%；第 10.3 节的修复之后全部领先（×0.83–0.95）。
 
 注：本节的数字都是第 10.3 节修复（融合路由）之前的；修复后纯 decode 又快约 12%（第 6 节主表、第 10.3 节）。
 
-### 混合服务（matrix c8 / 高并发）（ag_rs / ar）
+以下各表的 ag_rs / ar 指部署的 decode MoE 模式；两次部署的 prefill 都走 ag_rs。
+
+### 混合服务（matrix c8 / 高并发）（decode 走 ag_rs / ar）
 
 | ISL/OSL | cache | 并发 | TTFT P90 (s) ag_rs / ar / 比值 | TPOT mean (ms) ag_rs / ar / 比值 | Output tok/s ag_rs / ar / 比值 |
 |---|---|---|---|---|---|
@@ -551,7 +553,7 @@ ag_rs 每层还要再加一次 sglang 的 all-gather（约 7–15 µs）。
 | 32K/1K | 0 | 64 | 19.53 / 27.98 / 1.433 | 35.07 / 30.36 / 0.866 | 1420 / 1431 / 1.008 |
 | 64K/1K | 0 | 64 | 52.27 / 39.22 / 0.750 | 53.38 / 60.20 / 1.128 | 828 / 833 / 1.006 |
 
-### 纯 prefill（ag_rs / ar）
+### 纯 prefill（两次部署都走 ag_rs，对照）
 
 | ISL/OSL | cache | 并发 | TTFT mean (s) ag_rs / ar / 比值 | prefill tok/s ag_rs / ar / 比值 |
 |---|---|---|---|---|
@@ -576,7 +578,7 @@ ag_rs 每层还要再加一次 sglang 的 all-gather（约 7–15 µs）。
 | 20K/1 | 0.9 | 32 | 1.08 / 1.08 / 0.997 | 58777 / 59096 / 1.005 |
 | 64K/1 | 0.85 | 32 | 4.70 / 4.70 / 0.999 | 61380 / 61898 / 1.008 |
 
-### 纯 decode（ag_rs / ar）
+### 纯 decode（decode 走 ag_rs / ar）
 
 | ISL/OSL | cache | 并发 | TPOT mean (ms) ag_rs / ar / 比值 | Output tok/s ag_rs / ar / 比值 |
 |---|---|---|---|---|

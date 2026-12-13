@@ -1126,6 +1126,11 @@ class Envs:
     # TP: run the first layer once per batch-size tier at load time (FlyDSL traces every kernel specialization on
     # its first use in a process: ~10 s stalls on the first prefills otherwise).
     SGLANG_GFX942_MEGA_TP_WARMUP = EnvBool(True)
+    # TP: keep TUNE's stream-tier H-split of the ag_rs layer (dp_stream_hsplit, M_r 256-704, from aiter M8); off:
+    # those batches take the TP path and the layer skips that H-split's w2 copy (~624 MB per layer per rank).
+    SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT = EnvBool(True)
+    # EP: run the layer once per batch-size tier at load time (as SGLANG_GFX942_MEGA_TP_WARMUP).
+    SGLANG_GFX942_MEGA_EP_WARMUP = EnvBool(True)
     SGLANG_AITER_MEGA_EPLB_PREFILL_ONLY = EnvBool(False)
     SGLANG_AITER_MEGA_EPLB_FUSED_MAP_RECORD = EnvBool(False)
     # Above 8192 tokens of context, aiter's non-static workspace is large enough

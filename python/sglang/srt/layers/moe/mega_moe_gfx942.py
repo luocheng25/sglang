@@ -30,9 +30,12 @@ in ``comm_mode="ar"`` (every rank the same rows, every rank the whole output), w
 routed weights.
 
 FlyDSL traces each kernel specialization on its first use in a process; the TP layer has a few per batch-size tier
-and, past its H-split edge, one per batch size. TP batches from ``_BUCKET_FROM`` rows per rank on are therefore
-padded to a multiple of ``_ROW_BUCKET``, and ``SGLANG_GFX942_MEGA_TP_WARMUP`` runs the first layer over every tier
-and bucket at load time.
+and, past its H-split edge (and in the stream-tier H-split where TUNE's dp_stream_hsplit is on), one per batch size.
+TP batches from ``_BUCKET_FROM`` rows per rank on are therefore padded to a multiple of ``_ROW_BUCKET`` (those of the
+stream-tier H-split to a multiple of ``_STREAM_BUCKET``), and ``SGLANG_GFX942_MEGA_TP_WARMUP`` runs the first layer
+over every tier and bucket at load time (``SGLANG_GFX942_MEGA_EP_WARMUP`` the EP layer over the same batch sizes).
+``SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT=0`` turns that H-split off (its w2 copy costs ~624 MB per layer per rank).
+Both layers take their routing from the split-K router of the base MoE path and one Triton launch (_build_routes).
 
 The kernels come from two other aiter trees, ``$SGLANG_MEGA_TP_AITER_SRC`` and ``$SGLANG_MEGA_EP_AITER_SRC``, whose
 ``aiter/ops/flydsl`` packages are imported next to the installed aiter as ``_sgl_mega_tp`` / ``_sgl_mega_ep``
@@ -76,14 +79,20 @@ _DEFAULT_LOCAL_TOKENS = 8192
 # The ar instance's max_local_tokens (replicated rows / world): decode batches up to 4x this take it.
 _AR_LOCAL_TOKENS = 256
 # TP batches of at least _BUCKET_FROM rows per rank are padded to a multiple of _ROW_BUCKET: the ag_rs kernels past
-# their H-split edge (M_r 1536 in M7) specialize per batch size, each new size a FlyDSL trace on its first use.
+# their H-split edge (M_r 1536 from M7) specialize per batch size, each new size a FlyDSL trace on its first use.
 _BUCKET_FROM = 1024
 _ROW_BUCKET = 256
+# With the stream-tier H-split on (TUNE's dp_stream_hsplit, aiter M8: M_r 256-704) one of its kernels specializes per
+# batch size too: those batches past its first are padded to a multiple of _STREAM_BUCKET.
+_STREAM_HSPLIT_ROWS = (256, 704)
+_STREAM_BUCKET = 64
 
 _LOADED: dict = {}
 _EP_STATE: dict = {}
 _TP_AR_LOGGED = False
 _TP_WARMED = False
+_TP_TUNED = False
+_STREAM_BUCKETED = False
 
 
 def mode() -> str:
@@ -105,13 +114,18 @@ class _TreeLoader(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     replaced by placeholders whose names raise when called, for paths the layer never takes (gfx950 only) whose
     imports reach outside ``aiter/ops/flydsl``."""
 
-    def __init__(self, package: str, src: Path, tree: Path, own: re.Pattern, stubs=None, extra=()):
+    def __init__(
+        self, package: str, src: Path, tree: Path, own: re.Pattern, stubs=None, extra=()
+    ):
         self.package, self.src, self.tree, self.own = package, src, tree, own
         self.stubs = dict(stubs or {})
         # Modules outside aiter/ops/flydsl the tree needs newer than the installed aiter's: served from the tree as
         # <package>._ext_<dotted name> (absolute imports of them renamed in every module this loader runs).
         self.extra = {
-            "_ext_" + name.replace(".", "_"): (name, src.parents[2].joinpath(*name.split(".")).with_suffix(".py"))
+            "_ext_" + name.replace(".", "_"): (
+                name,
+                src.parents[2].joinpath(*name.split(".")).with_suffix(".py"),
+            )
             for name in extra
         }
         self.aliases: dict = {}
@@ -124,7 +138,9 @@ class _TreeLoader(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         if rel in self.stubs:
             return importlib.util.spec_from_loader(fullname, self)
         if rel in self.extra:
-            return importlib.util.spec_from_file_location(fullname, self.extra[rel][1], loader=self)
+            return importlib.util.spec_from_file_location(
+                fullname, self.extra[rel][1], loader=self
+            )
         base = self.src.joinpath(*rel.split(".")) if rel else self.src
         make = importlib.util.spec_from_file_location
         if (base / "__init__.py").is_file():
@@ -165,7 +181,9 @@ class _TreeLoader(importlib.abc.MetaPathFinder, importlib.abc.Loader):
             file = module.__spec__.origin
             text = Path(file).read_text(encoding="utf-8")
             for rel_name, (dotted, _) in self.extra.items():
-                text = re.sub(rf"\b{re.escape(dotted)}\b", f"{self.package}.{rel_name}", text)
+                text = re.sub(
+                    rf"\b{re.escape(dotted)}\b", f"{self.package}.{rel_name}", text
+                )
             source = re.sub(r"\baiter\.ops\.flydsl\.", self.package + ".", text)
             # dont_inherit: this file's `from __future__ import annotations` must not turn the tree's annotations
             # (FlyDSL struct fields) into strings.
@@ -175,12 +193,16 @@ class _TreeLoader(importlib.abc.MetaPathFinder, importlib.abc.Loader):
 
 def _unavailable(name: str):
     def fail(*args, **kwargs):
-        raise RuntimeError(f"{name}: not available in SGLang's gfx942 MegaMoE import (a gfx950-only path)")
+        raise RuntimeError(
+            f"{name}: not available in SGLang's gfx942 MegaMoE import (a gfx950-only path)"
+        )
 
     return fail
 
 
-def _import_from_tree(package: str, env: str, own: re.Pattern, module: str, stubs=None, extra=()):
+def _import_from_tree(
+    package: str, env: str, own: re.Pattern, module: str, stubs=None, extra=()
+):
     if package not in _LOADED:
         src = os.environ.get(env, "")
         if not src or not (Path(src) / "aiter" / "ops" / "flydsl").is_dir():
@@ -212,14 +234,22 @@ def load_tp():
     # gemm_kernels.py (the shared expert's FP8 GEMM) needs these newer than the installed aiter's.
     extra = ("aiter.utility.graph_alloc", "aiter.jit.utils.hip_runtime")
     return _import_from_tree(
-        TP_PACKAGE, "SGLANG_MEGA_TP_AITER_SRC", _TP_OWN, "mega_moe_tp_gfx942", stubs, extra
+        TP_PACKAGE,
+        "SGLANG_MEGA_TP_AITER_SRC",
+        _TP_OWN,
+        "mega_moe_tp_gfx942",
+        stubs,
+        extra,
     )
 
 
 def load_ep():
     """``MegaMoEGfx942`` of ``$SGLANG_MEGA_EP_AITER_SRC``."""
     return _import_from_tree(
-        EP_PACKAGE, "SGLANG_MEGA_EP_AITER_SRC", _EP_OWN, "kernels.mega_moe_gfx942.mega_moe"
+        EP_PACKAGE,
+        "SGLANG_MEGA_EP_AITER_SRC",
+        _EP_OWN,
+        "kernels.mega_moe_gfx942.mega_moe",
     )
 
 
@@ -266,7 +296,9 @@ def _e8m0(scale: torch.Tensor) -> torch.Tensor:
         return _view(scale, torch.float8_e8m0fnu)
     mant, exp = torch.frexp(scale.float())
     if not bool(((mant == 0.5) | (scale == 0)).all()):
-        raise ValueError("MegaMoE gfx942: a shared-expert block scale is not a power of two")
+        raise ValueError(
+            "MegaMoE gfx942: a shared-expert block scale is not a power of two"
+        )
     codes = (exp.to(torch.int32) - 1 + 127).clamp(0, 254).to(torch.uint8)
     return codes.view(torch.float8_e8m0fnu)
 
@@ -293,9 +325,16 @@ def _shared_slices(moe, rank: int, world: int):
     n2, hidden = w1.shape
     inter = n2 // 2
     if inter % world or (inter // world) % 32:
-        raise ValueError(f"MegaMoE gfx942 tp: shared intermediate {inter} does not split into 32-row blocks / {world}")
+        raise ValueError(
+            f"MegaMoE gfx942 tp: shared intermediate {inter} does not split into 32-row blocks / {world}"
+        )
     part, blk = inter // world, (inter // world) // 32
-    rows = torch.cat([w1[rank * part : (rank + 1) * part], w1[inter + rank * part : inter + (rank + 1) * part]])
+    rows = torch.cat(
+        [
+            w1[rank * part : (rank + 1) * part],
+            w1[inter + rank * part : inter + (rank + 1) * part],
+        ]
+    )
     srows = torch.cat(
         [
             s1[rank * blk : (rank + 1) * blk],
@@ -329,10 +368,13 @@ def _build_tp(layer) -> None:
     from aiter.utility.fp4_utils import e8m0_shuffle
 
     tp = load_tp()
+    _tune_overrides(tp)
     parent = getattr(layer, "_gfx942_mega_parent", None)
     moe = parent() if parent is not None else None
     if moe is None or moe.shared_experts is None:
-        raise RuntimeError("MegaMoE gfx942 tp: the DeepSeek-V4.1 layer's shared expert is required")
+        raise RuntimeError(
+            "MegaMoE gfx942 tp: the DeepSeek-V4.1 layer's shared expert is required"
+        )
     group = _tp_group()
     rank, world = group.rank_in_group, group.world_size
     w13, w2 = layer.w13_weight.data, layer.w2_weight.data
@@ -366,29 +408,60 @@ def _build_tp(layer) -> None:
         device=w13.device,
     )
     if envs.SGLANG_GFX942_MEGA_TP_DECODE_AR.get():
-        layer._gfx942_mega_tp_ar = _build_tp_ar(tp, cfg, weights, layer._gfx942_mega_tp, group, w13.device)
+        layer._gfx942_mega_tp_ar = _build_tp_ar(
+            tp, cfg, weights, layer._gfx942_mega_tp, group, w13.device
+        )
     del weights
-    _release(layer.w13_weight, layer.w2_weight, getattr(layer, "w13_weight_scale_inv", None))
-    _release(getattr(layer, "w13_weight_scale", None), getattr(layer, "w2_weight_scale", None))
+    _release(
+        layer.w13_weight, layer.w2_weight, getattr(layer, "w13_weight_scale_inv", None)
+    )
+    _release(
+        getattr(layer, "w13_weight_scale", None),
+        getattr(layer, "w2_weight_scale", None),
+    )
     _release(getattr(layer, "w2_weight_scale_inv", None))
-    global _TP_WARMED
+    global _TP_WARMED, _STREAM_BUCKETED
+    if getattr(layer._gfx942_mega_tp, "_stream_hsplits", lambda: False)():
+        _STREAM_BUCKETED = True
     if not _TP_WARMED and envs.SGLANG_GFX942_MEGA_TP_WARMUP.get():
         _TP_WARMED = True
         _warmup_tp(layer)
 
 
+def _tune_overrides(tp) -> None:
+    """SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT=0: turn TUNE's dp_stream_hsplit off before any layer is built (a layer
+    builds that H-split's w2 copy only where the tier is on; trees without it are left alone)."""
+    global _TP_TUNED
+    if _TP_TUNED or envs.SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT.get():
+        return
+    import dataclasses
+
+    _TP_TUNED = True
+    for key, tune in list(tp.TUNE.items()):
+        if getattr(tune, "dp_stream_hsplit", False):
+            tp.TUNE[key] = dataclasses.replace(tune, dp_stream_hsplit=False)
+            logger.info(
+                "MegaMoE gfx942 tp: TUNE%s dp_stream_hsplit off (stream-tier H-split)",
+                key,
+            )
+
+
 def _bucket_rows(n: int) -> int:
-    """Rows per rank of a TP batch of n: from _BUCKET_FROM on, the next multiple of _ROW_BUCKET (the padding rows
-    route nowhere)."""
-    if n < _BUCKET_FROM:
+    """Rows per rank of a TP batch of n: from _BUCKET_FROM on, the next multiple of _ROW_BUCKET; past the first row of
+    the stream-tier H-split where it runs, the next multiple of _STREAM_BUCKET (the padding rows route nowhere)."""
+    lo, hi = _STREAM_HSPLIT_ROWS
+    if _STREAM_BUCKETED and lo < n <= hi:
+        b = -(-n // _STREAM_BUCKET) * _STREAM_BUCKET
+    elif n < _BUCKET_FROM:
         return n
-    b = -(-n // _ROW_BUCKET) * _ROW_BUCKET
+    else:
+        b = -(-n // _ROW_BUCKET) * _ROW_BUCKET
     return b if b <= _max_local_tokens() else n
 
 
 def _warmup_sizes(top: int) -> list:
     """Batch sizes up to top that reach every tier of the TP layer: all up to 32, then ~8% apart, 2^k and 2^k + 1,
-    and from _BUCKET_FROM on every bucket."""
+    and every bucket."""
     sizes, m, k = set(range(1, 33)), 32.0, 32
     while m < top:
         m *= 1.08
@@ -398,6 +471,9 @@ def _warmup_sizes(top: int) -> list:
         k *= 2
     sizes = {_bucket_rows(s) for s in sizes if s <= top}
     sizes.update(range(_BUCKET_FROM, top + 1, _ROW_BUCKET))
+    if _STREAM_BUCKETED:
+        lo, hi = _STREAM_HSPLIT_ROWS
+        sizes.update(range(lo + _STREAM_BUCKET, hi + 1, _STREAM_BUCKET))
     return sorted(s for s in sizes if s <= top)
 
 
@@ -413,7 +489,10 @@ def _warmup_tp(layer) -> None:
         if inst is None:
             continue
         cfg, dev = inst.cfg, inst.device
-        k, top = cfg.topk, cfg.max_local_tokens * (cfg.world_size if cfg.comm_mode == "ar" else 1)
+        k, top = (
+            cfg.topk,
+            cfg.max_local_tokens * (cfg.world_size if cfg.comm_mode == "ar" else 1),
+        )
         for m in _warmup_sizes(top):
             x = torch.zeros((m, cfg.model_dim), dtype=torch.bfloat16, device=dev)
             rows = torch.arange(m, dtype=torch.int32, device=dev).unsqueeze(1)
@@ -425,7 +504,11 @@ def _warmup_tp(layer) -> None:
             n += 1
         torch.cuda.synchronize(dev)
     torch.cuda.empty_cache()
-    logger.info("MegaMoE gfx942 tp: warmed up %d batch sizes in %.1f s", n, time.perf_counter() - t0)
+    logger.info(
+        "MegaMoE gfx942 tp: warmed up %d batch sizes in %.1f s",
+        n,
+        time.perf_counter() - t0,
+    )
 
 
 def _build_tp_ar(tp, cfg, weights, dp_layer, group, device):
@@ -453,7 +536,9 @@ def _build_tp_ar(tp, cfg, weights, dp_layer, group, device):
             and torch.equal(a, b)
         )
         if not same:
-            raise RuntimeError(f"MegaMoE gfx942 tp: the ar layer's {name} differs from the ag_rs layer's")
+            raise RuntimeError(
+                f"MegaMoE gfx942 tp: the ar layer's {name} differs from the ag_rs layer's"
+            )
         shared[name] = b
     ar._weights = dataclasses.replace(mine, **shared)
     global _TP_AR_LOGGED
@@ -484,8 +569,13 @@ def _build_ep(layer) -> None:
         shuffle_scale_a16w4(_view(s2, e8m0).reshape(-1, s2.shape[-1]), local, False),
     )
     layer._gfx942_mega_ep_weights = tuple(t.contiguous() for t in prepared)
-    _release(layer.w13_weight, layer.w2_weight, getattr(layer, "w13_weight_scale_inv", None))
-    _release(getattr(layer, "w13_weight_scale", None), getattr(layer, "w2_weight_scale", None))
+    _release(
+        layer.w13_weight, layer.w2_weight, getattr(layer, "w13_weight_scale_inv", None)
+    )
+    _release(
+        getattr(layer, "w13_weight_scale", None),
+        getattr(layer, "w2_weight_scale", None),
+    )
     _release(getattr(layer, "w2_weight_scale_inv", None))
     if "layer" not in _EP_STATE:
         # One instance for every layer, built (collective) on the first layer's weights.
@@ -507,7 +597,9 @@ def _build_ep(layer) -> None:
             w2=layer._gfx942_mega_ep_weights[2],
             w2_scale=layer._gfx942_mega_ep_weights[3],
             max_tok_per_rank=_max_local_tokens(),
-            swiglu_limit=float(getattr(config, "swiglu_limit", 0.0) or 0.0) if config is not None else 0.0,
+            swiglu_limit=float(getattr(config, "swiglu_limit", 0.0) or 0.0)
+            if config is not None
+            else 0.0,
             small_m_mtprs=(small,) if small > 0 else (),
             x_quant=envs.SGLANG_GFX942_MEGA_EP_X_QUANT.get(),
         )
@@ -517,6 +609,35 @@ def _build_ep(layer) -> None:
             _max_local_tokens(),
             small,
         )
+        if envs.SGLANG_GFX942_MEGA_EP_WARMUP.get():
+            topk = config.num_experts_per_tok if config is not None else 6
+            _warmup_ep(layer, w13.shape[2] * 2, local * parallel.moe_ep_size, topk)
+
+
+def _warmup_ep(layer, hidden: int, experts: int, topk: int) -> None:
+    """Run the EP layer (on the first layer's weights) once per batch size of _warmup_sizes at load time, as
+    _warmup_tp (collective, every rank in step): FlyDSL traces each kernel specialization on its first use."""
+    import time
+
+    t0 = time.perf_counter()
+    inst = _EP_STATE["layer"]
+    inst.bind_weights(*layer._gfx942_mega_ep_weights)
+    dev = layer._gfx942_mega_ep_weights[0].device
+    sizes = _warmup_sizes(_max_local_tokens())
+    for m in sizes:
+        x = torch.zeros((m, hidden), dtype=torch.bfloat16, device=dev)
+        rows = torch.arange(m, dtype=torch.int32, device=dev).unsqueeze(1)
+        cols = torch.arange(topk, dtype=torch.int32, device=dev).unsqueeze(0)
+        ids = (rows * 7 + cols * 61) % experts
+        weights = torch.full((m, topk), 1.0 / topk, dtype=torch.float32, device=dev)
+        inst.forward(x, weights, ids, max_tokens=m)
+    torch.cuda.synchronize(dev)
+    torch.cuda.empty_cache()
+    logger.info(
+        "MegaMoE gfx942 ep: warmed up %d batch sizes in %.1f s",
+        len(sizes),
+        time.perf_counter() - t0,
+    )
 
 
 def should_use(moe: DeepseekV2MoE) -> bool:
@@ -533,37 +654,6 @@ def _rows_replicated(forward_batch: Optional[ForwardBatch]) -> bool:
     from sglang.srt.layers.cp.utils import is_cp_active
 
     return not is_cp_active(forward_batch)
-
-
-def _real_rows(moe, forward_batch, start: int, rows: int) -> int | torch.Tensor | None:
-    """Count of the rows of [start, start + rows) that are real tokens: a host int under CP (a device tensor made from
-    it would be a synchronizing copy per layer), else the batch's device count (None: all of them)."""
-    meta = getattr(forward_batch, "attn_cp_metadata", None) if forward_batch is not None else None
-    actual = getattr(meta, "per_rank_actual_token", None)
-    if actual is not None and not _rows_replicated(forward_batch):
-        return int(actual[get_parallel().attn_cp_rank])
-    non_padded, _ = moe.topk.routing_inputs()
-    if non_padded is None:
-        return None
-    return (non_padded.to(torch.int64) - start).clamp(0, rows)
-
-
-def _route(moe, x: torch.Tensor, forward_batch, real: int | torch.Tensor | None):
-    """(topk ids int32 [n, K], weights f32 [n, K]) of the rows, padding rows' ids -1."""
-    n, k = x.shape[0], moe.top_k
-    if n == 0:
-        return (
-            x.new_empty((0, k), dtype=torch.int32),
-            x.new_empty((0, k), dtype=torch.float32),
-        )
-    logits = moe.gate(x, forward_batch=forward_batch)
-    out = moe.topk(x, logits)
-    ids = out.topk_ids.to(torch.int32)
-    weights = out.topk_weights.to(torch.float32)
-    if real is not None:
-        pad = torch.arange(n, device=x.device) >= real
-        ids = ids.masked_fill(pad.unsqueeze(1), -1)
-    return ids, weights
 
 
 def forward(
@@ -592,10 +682,7 @@ def forward(
         route, wts = _tp_routes(moe, x, forward_batch, per, start)
         y = _run_tp(moe.experts._gfx942_mega_tp, x, route, wts, per)
     else:
-        real = _real_rows(moe, forward_batch, start, x.shape[0])
-        ids, weights = _route(moe, x, forward_batch, real)
-        if not moe.routed_scaling_factor_fused_in_topk:
-            weights = weights * moe.routed_scaling_factor
+        ids, weights = _ep_routes(moe, x, forward_batch, start)
         y = _forward_ep(moe, x, ids, weights, per)
     if not split:
         return y if per == total else y[:total]
@@ -623,8 +710,11 @@ def _routes_kernel(
     KP: tl.constexpr,
     BLOCK_R: tl.constexpr,
     REAL: tl.constexpr,
+    SHARED: tl.constexpr,
 ):
     # REAL 0: all n rows are tokens; 1: *real_ptr - start of them (the batch's non-padded count); 2: real_rows.
+    # SHARED 1: a last column for the shared expert (TP), 0: the top-K only (EP).
+    W = K + SHARED
     r = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)[:, None]
     c = tl.arange(0, KP)[None, :]
     if REAL == 1:
@@ -635,24 +725,44 @@ def _routes_kernel(
         real = n
     in_row = r < n
     tok = r < real
-    ids = tl.load(ids_ptr + r * ids_stride + c, mask=in_row & (c < K), other=-1).to(tl.int32)
-    w = tl.load(w_ptr + r * w_stride + c, mask=in_row & (c < K), other=0.0).to(tl.float32) * scale
-    first = tl.load(ids_ptr + r * ids_stride, mask=in_row, other=-1).to(tl.int32)
+    ids = tl.load(ids_ptr + r * ids_stride + c, mask=in_row & (c < K), other=-1).to(
+        tl.int32
+    )
+    w = (
+        tl.load(w_ptr + r * w_stride + c, mask=in_row & (c < K), other=0.0).to(
+            tl.float32
+        )
+        * scale
+    )
     ids = tl.where(tok, ids, -1)
-    route = tl.where(c == K, tl.where(tok & (first >= 0), shared_id, -1), ids)
-    wt = tl.where(c == K, tl.where(in_row, 1.0, 0.0), w)
-    mask = (r < per) & (c <= K)
-    tl.store(route_ptr + r * (K + 1) + c, route, mask=mask)
-    tl.store(wts_ptr + r * (K + 1) + c, wt, mask=mask)
+    if SHARED:
+        first = tl.load(ids_ptr + r * ids_stride, mask=in_row, other=-1).to(tl.int32)
+        ids = tl.where(c == K, tl.where(tok & (first >= 0), shared_id, -1), ids)
+        w = tl.where(c == K, tl.where(in_row, 1.0, 0.0), w)
+    mask = (r < per) & (c < W)
+    tl.store(route_ptr + r * W + c, ids, mask=mask)
+    tl.store(wts_ptr + r * W + c, w, mask=mask)
 
 
-def _build_routes(ids, weights, per: int, shared_id: int, scale=1.0, real_t=None, real_i=None, start=0):
+def _build_routes(
+    ids,
+    weights,
+    per: int,
+    shared_id: int,
+    scale=1.0,
+    real_t=None,
+    real_i=None,
+    start=0,
+    shared=True,
+):
     """(route int32 [per, K + 1], weights f32 [per, K + 1]) of the TP layer in one launch: the top-K of the first
     n rows then the shared expert (id shared_id, weight 1); the rows past the real tokens (real_t: device count of
-    the batch's non-padded tokens, less start; real_i: their count) and those past n route nowhere."""
+    the batch's non-padded tokens, less start; real_i: their count) and those past n route nowhere. shared=False:
+    [per, K], the top-K only (the EP layer)."""
     n, k = ids.shape
-    route = torch.empty((per, k + 1), dtype=torch.int32, device=ids.device)
-    wts = torch.empty((per, k + 1), dtype=torch.float32, device=ids.device)
+    w = k + int(shared)
+    route = torch.empty((per, w), dtype=torch.int32, device=ids.device)
+    wts = torch.empty((per, w), dtype=torch.float32, device=ids.device)
     mode_ = 1 if real_t is not None else (2 if real_i is not None else 0)
     block = 64
     _routes_kernel[(triton.cdiv(per, block),)](
@@ -670,33 +780,65 @@ def _build_routes(ids, weights, per: int, shared_id: int, scale=1.0, real_t=None
         ids.stride(0),
         weights.stride(0),
         K=k,
-        KP=triton.next_power_of_2(k + 1),
+        KP=triton.next_power_of_2(w),
         BLOCK_R=block,
         REAL=mode_,
+        SHARED=int(shared),
     )
     return route, wts
 
 
-def _tp_routes(moe, x, forward_batch, per: int, start: int):
-    """The TP layer's routing of these rows (padded to per): the gate (the split-K decode router where it serves, as
-    the base MoE path), the top-K, then _build_routes; three launches at decode."""
-    k = moe.top_k
-    if x.shape[0] == 0:
-        ids = x.new_empty((0, k), dtype=torch.int32)
-        weights = x.new_empty((0, k), dtype=torch.float32)
-        return _build_routes(ids, weights, per, moe.experts.num_experts)
+def _gate_topk(moe, x, forward_batch):
+    """(topk ids, topk weights, routed scale, real_t, real_i) of these rows: the gate (the split-K decode router where
+    it serves, as the base MoE path) and the top-K, then where the real tokens end (_build_routes)."""
     from sglang.srt.models.deepseek_common.amd import deepseek_v2_hip_moe as hip_moe
 
     logits, partials = hip_moe.forward_gate(moe, x, None, fused_gate=True)
-    out = moe.topk(x, logits, **({} if partials is None else {"router_logits_partials": partials}))
-    scale = 1.0 if moe.routed_scaling_factor_fused_in_topk else moe.routed_scaling_factor
-    meta = getattr(forward_batch, "attn_cp_metadata", None) if forward_batch is not None else None
+    out = moe.topk(
+        x, logits, **({} if partials is None else {"router_logits_partials": partials})
+    )
+    scale = (
+        1.0 if moe.routed_scaling_factor_fused_in_topk else moe.routed_scaling_factor
+    )
+    meta = (
+        getattr(forward_batch, "attn_cp_metadata", None)
+        if forward_batch is not None
+        else None
+    )
     actual = getattr(meta, "per_rank_actual_token", None)
     if actual is not None and not _rows_replicated(forward_batch):
+        # A host count: a device tensor made from it would be a synchronizing copy per layer.
         real_t, real_i = None, int(actual[get_parallel().attn_cp_rank])
     else:
         real_t, real_i = moe.topk.routing_inputs()[0], None
-    return _build_routes(out.topk_ids, out.topk_weights, per, moe.experts.num_experts, scale, real_t, real_i, start)
+    return out.topk_ids, out.topk_weights, scale, real_t, real_i
+
+
+def _tp_routes(moe, x, forward_batch, per: int, start: int):
+    """The TP layer's routing of these rows (padded to per): _gate_topk, then _build_routes; three launches at
+    decode."""
+    if x.shape[0] == 0:
+        ids = x.new_empty((0, moe.top_k), dtype=torch.int32)
+        weights = x.new_empty((0, moe.top_k), dtype=torch.float32)
+        return _build_routes(ids, weights, per, moe.experts.num_experts)
+    ids, weights, scale, real_t, real_i = _gate_topk(moe, x, forward_batch)
+    return _build_routes(
+        ids, weights, per, moe.experts.num_experts, scale, real_t, real_i, start
+    )
+
+
+def _ep_routes(moe, x, forward_batch, start: int):
+    """The EP layer's routing of these rows (ids int32 / weights f32 [n, K], padding rows' ids -1): as _tp_routes
+    without the shared column (EP runs the shared expert beside the layer)."""
+    n, k = x.shape[0], moe.top_k
+    if n == 0:
+        return x.new_empty((0, k), dtype=torch.int32), x.new_empty(
+            (0, k), dtype=torch.float32
+        )
+    ids, weights, scale, real_t, real_i = _gate_topk(moe, x, forward_batch)
+    return _build_routes(
+        ids, weights, n, -1, scale, real_t, real_i, start, shared=False
+    )
 
 
 def _run_tp(layer, x, route, wts, per: int) -> torch.Tensor:
@@ -715,7 +857,9 @@ def _forward_tp(moe, x, ids, weights, per: int, layer=None) -> torch.Tensor:
     """[per, H]: these rows with top-K ids / weights (padded to ``per``) through the TP layer (default the ag_rs one),
     the shared expert as column E."""
     route, wts = _build_routes(ids, weights, per, moe.experts.num_experts)
-    return _run_tp(layer if layer is not None else moe.experts._gfx942_mega_tp, x, route, wts, per)
+    return _run_tp(
+        layer if layer is not None else moe.experts._gfx942_mega_tp, x, route, wts, per
+    )
 
 
 def _forward_ep(moe, x, ids, weights, per: int) -> torch.Tensor:
@@ -729,10 +873,12 @@ def _forward_ep(moe, x, ids, weights, per: int) -> torch.Tensor:
         weights = torch.zeros((1, ids.shape[1]), dtype=torch.float32, device=x.device)
     else:
         rows = x.contiguous()
+    # y is a view of the layer's buffer, which the next layer's call overwrites: the sum below is its copy.
     y = layer.forward(rows, weights.contiguous(), ids.contiguous(), max_tokens=per)[:n]
+    shared = moe._forward_shared_experts(x)
+    y = y.clone() if shared is None else y + shared
+    if n == per:
+        return y
     out = x.new_zeros((per, x.shape[1]))
     out[:n] = y
-    shared = moe._forward_shared_experts(x)
-    if shared is not None:
-        out[:n] += shared
     return out

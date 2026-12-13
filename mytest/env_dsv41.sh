@@ -24,8 +24,9 @@ export PYTHONPATH="$EXTRA_PYTHONPATH:$PYTHONPATH"
 # attention kernels key on a token bucket: ~2 s on the first extend of a new size, ~40 s of CUDA graph capture).
 export TRITON_CACHE_AUTOTUNING="${TRITON_CACHE_AUTOTUNING:-1}"
 # MegaMoE trees loaded side by side with the base aiter (scheme C), and the FlyDSL / MORI they need.
-# MegaMoE TP: luocheng/mega-tp-v41-tp4 M7 (7514d9211); M6 (6df8b82e2) in /sgl-workspace/aiter-megatp
-export SGLANG_MEGA_TP_AITER_SRC="${SGLANG_MEGA_TP_AITER_SRC:-/sgl-workspace/aiter-megatp-m7}"
+# MegaMoE TP: luocheng/mega-tp-v41-tp4 M14c (9b48631c4); M7 (7514d9211) in /sgl-workspace/aiter-megatp-m7,
+# M6 (6df8b82e2) in /sgl-workspace/aiter-megatp
+export SGLANG_MEGA_TP_AITER_SRC="${SGLANG_MEGA_TP_AITER_SRC:-/sgl-workspace/aiter-megatp-m14}"
 export SGLANG_MEGA_EP_AITER_SRC="${SGLANG_MEGA_EP_AITER_SRC:-/sgl-workspace/aiter-megaep}"
 export MODEL="${MODEL:-/data/models/DeepSeek-V4.1-Flash-1017}"
 unset _SP

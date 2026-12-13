@@ -21,6 +21,7 @@
 #   RADIX (on) | off   GRAPH (decode_only) | off   OVERLAP (1) | 0
 #   MEGA_LOCAL_TOKENS (8192)  rows one rank passes to one MegaMoE call (SGLANG_GFX942_MEGA_MOE_MAX_LOCAL_TOKENS)
 #   MEGA_TP_DECODE_AR (1) | 0  MOE=tp: decode's replicated rows on the comm_mode "ar" layer instead of ag_rs + AG
+#   MEGA_TP_STREAM_HSPLIT (0) | 1  MOE=tp: the stream-tier H-split of M_r 256-704 (aiter M8; +~25 GB per rank)
 #   SGLANG_LAUNCHER_DRY_RUN=1 prints the command and environment without starting the server.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -86,6 +87,9 @@ if [[ "$MOE" != base ]]; then
   export SGLANG_AMD_USE_FLYDSL_MEGA_MOE=1 SGLANG_GFX942_MEGA_MOE="$MOE"
   # tp: replicated decode rows on the layer's comm_mode "ar" instance (MEGA_TP_DECODE_AR=0: split into ag_rs + AG)
   export SGLANG_GFX942_MEGA_TP_DECODE_AR="${MEGA_TP_DECODE_AR:-1}"
+  # tp: the stream-tier H-split (TUNE's dp_stream_hsplit, M_r 256-704) off by default: its w2 copy costs ~25 GB per
+  # rank of KV pool (40 layers x ~624 MB) for a few percent on those batches (MEGA_TP_STREAM_HSPLIT=1: on)
+  export SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT="${MEGA_TP_STREAM_HSPLIT:-0}"
   export SGLANG_GFX942_MEGA_MOE_MAX_LOCAL_TOKENS="$MEGA_LOCAL_TOKENS"
   export MORI_SHMEM_HEAP_SIZE="${MORI_SHMEM_HEAP_SIZE:-16G}"
   MOE_ARGS=(--moe-a2a-backend megamoe)

@@ -92,6 +92,8 @@ rocprof（每实例 16 条 32K decode；rank 0，ms / 步；集合通信和 Mega
 
   （TPOT mean，ms）
 
+12-13：同样的路由改法（split-K router + `_build_routes`，不带 shared 列）也用到了 MegaMoE EP 上，EP 的加载时预热也一并补上（[实现与优化记录](NOTES_optimizations_mi325x.md)第 7 节）。
+
 ## 4. 修复前的补测记录
 
 第 1 节的修复之前，首批请求的长尾会拉高少数用例（文档也做过同样处理）。修复前的每个 MegaMoE TP 版本都补测了同一组用例，原始结果保留在 `*.orig.jsonl`（`rerun_firstwave.sh`）；最终版本（`c2x4_tp_final`）和只加预热的 `c2x4_tp_m7ar_w` 不需要补测。
@@ -112,14 +114,17 @@ rocprof（每实例 16 条 32K decode；rank 0，ms / 步；集合通信和 Mega
 
 这些长尾的原因已经查明并修复：MegaMoE TP 各档 kernel 的首次 FlyDSL 追踪（约 10–13 s）和 Triton 注意力 kernel 新 token 桶的 autotune（约 2 s），见第 1 节。
 
+12-13 的重测（`rerun_all.sh`）不再合并补测：MegaMoE TP 和 EP 都在加载时预热；TP8 和 base 没有预热，所以在正式测试之后又补测了同一组用例（`rerun_firstwave.sh` 的 `MERGE=0`），补测值与正式结果一致，没有长尾。
+
 ## 5. 后续
 
 - 第 2 节的 SWA 前缀续用：在 radix cache 里为分叉点补算一个窗口的 SWA KV，避免首批请求退回到上一个 chunk 边界（sglang 通用改进）。
-- MegaMoE TP 的 H 切档按确切批量特化（`compile_push` / `compile_y`）：建议 aiter 侧改成运行时参数；本分支用 256 行分桶绕开。
+- MegaMoE TP 的 H 切档按确切批量特化（`compile_push` / `compile_y`）：建议 aiter 侧改成运行时参数；本分支用 256 行分桶绕开。M8 的 stream H 切（M_r 257–704）也有一个 kernel 按确切批量特化，开启时用 64 行分桶绕开。
 - 严格 token-split decode：等效测量显示没有收益（[实现与优化记录](NOTES_optimizations_mi325x.md)第 3 节），暂不实施；若 decode 批量和 GEMM 权重读量的取舍变化（例如权重用 FP4 或更低精度），可以用 `profile_decode_pair.sh` 和同一节的方法复测。
 - `SGLANG_GFX942_HIP_SPARSE_SPLITK_HEAD_GROUPS=1` 在 prefill CP 的 late-layer tail 里卡住的原因还没查（本次用只作用于 decode 的新开关绕开了）。
 - decode 时 indexer 和 `wqkv_a` 仍在每卡全量计算，可以按 token 切分（不涉及权重读量），这也是 token-split decode 有可能占优的地方。
-- MegaMoE TP 后续的 M8 计划优化 ag_rs 的小 M 档（M_r 1–512）；decode 已改走 ar，这部分只影响短 extend，decode 要看 ar 模式小 M 的进展。
+- MegaMoE TP 的 M8 已包含在 M14c 里（12-13 测试）：stream 档的收尾量化和排序并进入口让 M_r 16–512 快 1.5–4%，但只影响短 extend，端到端在噪声以内；decode 走 ar，要看 ar 模式小 M 的进展。
+- M8 的 stream H 切在 kernel bench 里快 3–5%，端到端唯一用到它的两个用例却慢约 4%，原因未查（可能与 CP 的 KV all-gather 争用 SDMA / XGMI）；它还要多占每卡约 25 GB 显存，目前默认关闭（[实现与优化记录](NOTES_optimizations_mi325x.md)第 6 节）。
 
 ## 复现
 

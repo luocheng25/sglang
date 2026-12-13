@@ -99,11 +99,21 @@ decode 选按头切而不是严格的 token-split（owner 算全部 64 头），
 | C + MegaMoE EP | 17.77 | 0 | 9 / 9 | 29.74M（×2 实例） |
 | C + base MoE | 17.78 | 0 | — | 25.96M（×2 实例） |
 
-开启 stream H 切时，第一次检查出现 1 个 severe：一道题的第 26 个 token 生成了 “ (”，而复核时 “,” 的概率为 0.997。之后的检查没有复现：
-- 同一部署上又测了 4 次（并发 8 / 8 / 16 / 1），都是 0；
-- stream H 切的压力测试（随机批量、补齐行、各卡随机错开进入，开、关各 200 批）没有任何数值误差或不确定性（[实现与优化记录](NOTES_optimizations_mi325x.md)第 6 节）。
+**偶发 severe**：开启 stream H 切的第一次检查、以及最终代码的 EP 冒烟测试，各出现过 1 个 severe（生成的 token 在复核时概率 < 1%）。为此做了复现（[问题调查与修复](NOTES_investigations_mi325x.md)第 5 节），每个配置连续跑 15 轮、约 24 万 token：
 
-所以按偶发处理；文档 TP8 每次也有 0–2 个。最终代码的冒烟测试里，C + MegaMoE EP 也出现过 1 个 severe（另一道题的第 283 个 token），说明这类偶发事件与 stream H 切无关；同一次冒烟里 C + MegaMoE TP 为 18.95/1k、severe 0。12-12 测过的旧版本（M6、M7、M7 + ar、M7 最终版）都是 severe 0、needle 9/9（[实现与优化记录](NOTES_optimizations_mi325x.md)第 4、5 节）。
+| 配置 | severe（15 轮） |
+|---|---|
+| C + MegaMoE EP | 0 |
+| C + MegaMoE TP（主配置） | 0 |
+| C + MegaMoE TP（开启 stream H 切） | 1 |
+| **TP8 + GEMM 调优** | **3** |
+
+- 所有配置都会出现，原始 TP8 反而最多，事件都是语境通顺的替代说法（与文档描述相同），所以不是方案 C 或 MegaMoE 引入的。
+- 成因：同一个上下文在不同的批次组成下数值略有差异，在少数有几种合理续写的“脆弱位置”被放大；生成和复核正好落在两侧时就记一个 severe。
+- C + MegaMoE TP 对完全相同的请求几乎是确定的：同一批序列单独复核两次，只有 5 处 top-1 不同，TP8 有 283 处。这也是 TP8 的 severe 更多的原因。
+- stream H 切的压力测试同样没有发现数值误差（[实现与优化记录](NOTES_optimizations_mi325x.md)第 6 节）。
+
+12-12 测过的旧版本（M6、M7、M7 + ar、M7 最终版）都是 severe 0、needle 9/9（[实现与优化记录](NOTES_optimizations_mi325x.md)第 4、5 节）。
 
 ## 3. 性能数据
 

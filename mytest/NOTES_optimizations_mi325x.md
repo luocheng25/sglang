@@ -620,7 +620,7 @@ SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT=0 python check_mega_moe_gfx942.py --mode tp 
 SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT=1 python megatp_compile_sweep.py           # 预热之后还会追踪的尺寸
 SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT=1 python stress_mega_tp.py 200            # 随机批量、补齐行、各卡错开
 python3 compare_two.py c2x4_tp_final=M7 c2x4_tp_m14=M14c; python3 compare_two.py c2x4_tp_m14=关闭 c2x4_tp_m14sh=开启
-# EP 接入层对齐（第 7 节；EP 需要 PYTHONPATH 里有 /sgl-workspace/mori/python）
+# EP 接入层对齐（第 7 节；EP 需要 PYTHONPATH 里有 $MORI_PYTHON，见 env_dsv41.sh）
 python test_mega_routes.py; python check_mega_moe_gfx942.py --mode ep; python megatp_compile_sweep.py --moe ep
 python3 compare_two.py c2x4_ep=12-12 c2x4_ep_r2=12-13
 # MegaMoE TP M14c → M25（第 8 节；env_dsv41.sh 默认 M25 树）

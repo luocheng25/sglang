@@ -412,6 +412,8 @@ decode 选按头切而不是严格的 token-split（owner 算全部 64 头），
 
 ```bash
 cd mytest
+# 新机器：先按 env_dsv41.sh 开头的说明准备环境（各组件的版本和提交），再 . ./env_dsv41.sh。
+# 压测数据和 needle 语料首次运行时自动生成（需要联网一次）。原始结果不在 git 里，每个用例的关键指标见 results_scheme_c_mi325x.csv。
 # MegaMoE TP 接入校验（路由单测、两种构造的数值校验、EP、编译扫描；GPU 0-3 空闲）
 ./validate_megatp.sh
 # MegaMoE TP M25 两种构造重测（12-14 的数据）。全部配置：./rerun_all.sh（tp → tpw2h → tp8 → ep → base），每个配置等 8 卡空闲 15 分钟后开始

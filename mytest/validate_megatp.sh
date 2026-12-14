@@ -43,7 +43,7 @@ for s in ${STEPS:-routes tp w2h ep sweep sweepw2h}; do
     routes) step routes exit env HIP_VISIBLE_DEVICES=0 python mytest/test_mega_routes.py ;;
     tp) step tp exit python mytest/check_mega_moe_gfx942.py --mode tp tp-ar ;;
     w2h) step w2h exit python mytest/check_mega_moe_gfx942.py --mode tp tp-ar --w2h-only ;;
-    ep) step ep exit env PYTHONPATH="/sgl-workspace/mori/python:${PYTHONPATH:-}" \
+    ep) step ep exit env PYTHONPATH="$MORI_PYTHON:${PYTHONPATH:-}" \
       python mytest/check_mega_moe_gfx942.py --mode ep ;;
     sweep) step sweep notrace python mytest/megatp_compile_sweep.py --bucket --graph ;;
     sweepw2h) step sweepw2h notrace python mytest/megatp_compile_sweep.py --w2h-only --bucket --graph ;;

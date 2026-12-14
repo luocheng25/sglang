@@ -30,6 +30,18 @@ ready() {
 }
 gpus_idle() { [ "$(rocm-smi --showmemuse 2>/dev/null | grep -c 'VRAM%): 0$')" -ge 8 ]; }
 
+corpus() {  # gen_dataset.py's tokenized-corpus cache for $MODEL (the needle check's text), built if missing
+  local name f
+  name="$(basename "$MODEL")"
+  f=".corpus_ids_${name}.json"
+  [ "$name" = DeepSeek-V4.1-Flash ] && f=.corpus_ids.json
+  if [ ! -s "$E/$f" ]; then
+    (cd "$E" && python3 gen_dataset.py --model "$MODEL" --input-len 1024 --cache-ratio 0 --num-prompts 1 \
+      --out "$LOGS/corpus_bootstrap.jsonl") > "$LOGS/corpus_bootstrap.log" 2>&1
+  fi
+  echo "$f"
+}
+
 start() {  # <command...>, in a new session (its process group id is $PG)
   setsid "$@" > "$LOGS/rerun_${TAG}_launch.log" 2>&1 < /dev/null &
   PG=$!
@@ -78,7 +90,9 @@ run() {  # <key>
     log "$TAG correctness: $(tail -n 1 "$LOGS/rerun_${TAG}_correct.log")"
   fi
   if [ "${CHECKS:-1}" = 1 ] && [ "$needle" = 1 ]; then
-    (cd "$E" && URL=$URL python3 -I needle_check.py "${TAG}_needle" "$MODEL" .corpus_ids.json) \
+    local ids
+    ids="$(corpus)"
+    (cd "$E" && URL=$URL python3 -I needle_check.py "${TAG}_needle" "$MODEL" "$ids") \
       > "$LOGS/rerun_${TAG}_needle.log" 2>&1
     log "$TAG needle: $(tail -n 1 "$LOGS/rerun_${TAG}_needle.log")"
   fi

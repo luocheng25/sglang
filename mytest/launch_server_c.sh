@@ -49,11 +49,17 @@ MEGA_LOCAL_TOKENS="${MEGA_LOCAL_TOKENS:-8192}"
 case "$MOE" in tp | base) EP_SIZE=1 ;; ep) EP_SIZE=4 ;; *) die "MOE must be tp, ep or base (got $MOE)" ;; esac
 [[ "$CP" == 0 || "$CP" == 1 ]] || die "CP must be 0 or 1"
 [[ -f "$MODEL/config.json" || "${SGLANG_LAUNCHER_DRY_RUN:-0}" == 1 ]] || die "missing model: $MODEL"
-for d in "$SGLANG_MEGA_TP_AITER_SRC" "$SGLANG_MEGA_EP_AITER_SRC" /sgl-workspace/mori/python; do
-  [[ -d "$d" ]] || die "missing $d"
+# Only the kernel tree (and MORI) the chosen MoE loads: MegaMoE TP needs neither the EP tree nor MORI.
+case "$MOE" in
+  tp) NEED=("$SGLANG_MEGA_TP_AITER_SRC") ;;
+  ep) NEED=("$SGLANG_MEGA_EP_AITER_SRC" "$MORI_PYTHON") ;;
+  *) NEED=() ;;
+esac
+for d in ${NEED[@]+"${NEED[@]}"}; do
+  [[ -d "$d" ]] || die "missing $d (see the setup notes at the top of env_dsv41.sh)"
 done
 
-export PYTHONPATH="$PYTHONPATH:/sgl-workspace/mori/python"
+export PYTHONPATH="$PYTHONPATH:$MORI_PYTHON"
 export HIP_VISIBLE_DEVICES="$DEVS" CUDA_VISIBLE_DEVICES="$DEVS"
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False PYTORCH_ALLOC_CONF=expandable_segments:False
 export PYTHONDONTWRITEBYTECODE=1 AITER_CONFIG_STAMP=2 AITER_REBUILD=0

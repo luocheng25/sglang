@@ -9,6 +9,9 @@ batch sizes to warm up (the first of each new set of specializations) and the to
   --moe ep: the MegaMoE EP layer (mega_moe_gfx942._forward_ep) over the --ag-rs sizes as rows per rank
 The layers are built with SGLang's load-time warm-up unless SGLANG_GFX942_MEGA_TP_WARMUP / _EP_WARMUP=0: what traces is
 what the warm-up leaves to the first batches.
+  --w2h-only: both TP instances w2h_only; --bucket: ag_rs batches padded as forward() pads them (what serving traces;
+  without it the raw sizes show which tiers specialize per size); --graph: then one CUDA graph capture of the ar
+  instance per sglang decode batch size (traces inside the capture must be none).
 Usage (GPUs idle):  . mytest/env_dsv41.sh; HIP_VISIBLE_DEVICES=4,5,6,7 python mytest/megatp_compile_sweep.py [--moe ep] [--ag-rs ..] [--ar ..]
 """
 
@@ -47,72 +50,117 @@ def _patch_flydsl():
     jf.JitFunction._trace = timed
 
 
-# Tier edges of TUNE (ds_dp4) and neighbours: when both sizes of a pair trace, that tier specializes per batch size.
+# Tier edges of TUNE (ds_dp4; aiter M25 default and w2h_only layers) and neighbours: when both sizes of a pair trace,
+# that tier specializes per batch size.
 AG_RS_SIZES = (
-    1,
-    2,
-    3,
-    4,
-    8,
-    16,
-    17,
-    32,
-    33,
-    64,
-    65,
-    66,
-    128,
-    129,
-    256,
-    257,
-    400,
-    401,
-    402,
-    512,
-    513,
-    704,
-    705,
-    706,
-    1000,
-    1001,
-    1023,
-    1024,
-    1025,
-    1535,
-    1536,
-    1537,
-    1538,
-    2047,
-    2048,
-    2049,
-    3000,
-    3001,
-    4095,
-    4096,
+    *(1, 2, 3, 4, 5, 6, 8, 15, 16, 17, 18, 32, 33, 64, 65, 66, 128, 129, 200, 201),
+    *(
+        255,
+        256,
+        257,
+        258,
+        400,
+        401,
+        402,
+        512,
+        513,
+        704,
+        705,
+        706,
+        800,
+        801,
+        863,
+        864,
+        865,
+        866,
+    ),
+    *(
+        1000,
+        1001,
+        1023,
+        1024,
+        1025,
+        1119,
+        1120,
+        1121,
+        1122,
+        1200,
+        1201,
+        1247,
+        1248,
+        1249,
+        1250,
+    ),
+    *(
+        1280,
+        1408,
+        1409,
+        1410,
+        1535,
+        1536,
+        1537,
+        1538,
+        2047,
+        2048,
+        2049,
+        3000,
+        3001,
+        4095,
+        4096,
+    ),
 )
 AR_SIZES = (
+    *(
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        16,
+        17,
+        18,
+        32,
+        33,
+        64,
+        65,
+        128,
+        136,
+        137,
+        138,
+    ),
+    *(256, 257, 512, 513, 832, 833, 1000, 1001, 1024),
+)
+# sglang's decode CUDA graph batch sizes (launch_server_c.sh: max_running_requests 136).
+GRAPH_SIZES = (
     1,
     2,
-    3,
     4,
     8,
+    12,
     16,
-    17,
+    24,
     32,
-    33,
+    40,
+    48,
+    56,
     64,
-    65,
+    72,
+    80,
+    88,
+    96,
+    104,
+    112,
+    120,
     128,
     136,
-    137,
-    138,
-    256,
-    257,
-    512,
-    513,
-    1000,
-    1001,
-    1024,
 )
 
 
@@ -146,6 +194,7 @@ def worker(rank, world, port, args, results):
         gate_up, gate_up_s, down, down_s = C._replicated_shared(shared, group, world)
         os.environ["SGLANG_GFX942_MEGA_MOE"] = args.moe
         os.environ["SGLANG_GFX942_MEGA_TP_DECODE_AR"] = "1"
+        os.environ["SGLANG_GFX942_MEGA_TP_W2H_ONLY"] = "1" if args.w2h_only else "0"
         os.environ["SGLANG_GFX942_MEGA_MOE_MAX_LOCAL_TOKENS"] = (
             "8192"  # launch_server_c.sh's MEGA_LOCAL_TOKENS
         )
@@ -232,10 +281,12 @@ def worker(rank, world, port, args, results):
             torch.cuda.synchronize(dev)
             dist.barrier(group=cpu)
             t0 = time.perf_counter()
+            # --bucket: padded as forward() pads an ag_rs batch (what serving traces).
+            per = mm._bucket_rows(n) if args.bucket and mode == "ag_rs" else n
             if mode == "ep":
                 mm._forward_ep(moe, x, ids, w, n)
             else:
-                mm._forward_tp(moe, x, ids, w, n, layer=inst)
+                mm._forward_tp(moe, x, ids, w, per, layer=inst)
             torch.cuda.synchronize(dev)
             dt = time.perf_counter() - t0
             if rank == 0:
@@ -248,12 +299,54 @@ def worker(rank, world, port, args, results):
             if EVENTS:
                 rows.append((mode, m, dt, list(EVENTS)))
                 EVENTS.clear()
+        if args.graph and args.moe == "tp":
+            rows += _capture(mm, moe, layer._gfx942_mega_tp_ar, s, dev, group, rank)
         results[rank] = rows
         dist.barrier(group=cpu)
         dist.destroy_process_group()
     except Exception:
         traceback.print_exc()
         results[rank] = None
+
+
+def _capture(mm, moe, inst, s, dev, group, rank):
+    """Capture one CUDA graph per GRAPH_SIZES batch of the ar instance (as sglang's decode capture: eager runs on a
+    side stream first, then the capture) and replay it: the traces inside the capture, and the error bits after."""
+    rows = []
+    stream = torch.cuda.Stream(device=dev)
+    for m in GRAPH_SIZES:
+        x = (torch.randn((m, s.H), device=dev) * 0.1).bfloat16()
+        ids = (
+            torch.arange(m, device=dev, dtype=torch.int32).unsqueeze(1) * 7
+            + torch.arange(s.topk, device=dev, dtype=torch.int32) * 61
+        ) % s.E
+        w = torch.full((m, s.topk), 1.0 / s.topk, device=dev)
+        for t in (x, ids):
+            dist.broadcast(t, 0, group=group)
+        stream.wait_stream(torch.cuda.current_stream(dev))
+        with torch.cuda.stream(stream):
+            for _ in range(2):
+                mm._forward_tp(moe, x, ids, w, m, layer=inst)
+        torch.cuda.current_stream(dev).wait_stream(stream)
+        torch.cuda.synchronize(dev)
+        EVENTS.clear()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            mm._forward_tp(moe, x, ids, w, m, layer=inst)
+        captured = list(EVENTS)
+        EVENTS.clear()
+        graph.replay()
+        torch.cuda.synchronize(dev)
+        err = inst.poll_errors()
+        if rank == 0:
+            print(
+                f"graph  {m:5d}: traces in capture {len(captured)}, error bits {err}, "
+                f"path {'>'.join(inst.last_path)}",
+                flush=True,
+            )
+        if captured or err:
+            rows.append(("graph", m, 0.0, captured or [("error_bits", float(err))]))
+    return rows
 
 
 def main():
@@ -271,6 +364,21 @@ def main():
     ap.add_argument(
         "--moe", choices=("tp", "ep"), default="tp", help="the MegaMoE layer to sweep"
     )
+    ap.add_argument(
+        "--w2h-only",
+        action="store_true",
+        help="both TP instances w2h_only (SGLANG_GFX942_MEGA_TP_W2H_ONLY)",
+    )
+    ap.add_argument(
+        "--bucket",
+        action="store_true",
+        help="pad ag_rs batches as forward() does (_bucket_rows)",
+    )
+    ap.add_argument(
+        "--graph",
+        action="store_true",
+        help="then capture the ar instance's decode CUDA graphs (GRAPH_SIZES)",
+    )
     args = ap.parse_args()
     world = 4
     with socket.socket() as sk:
@@ -285,10 +393,11 @@ def main():
         total += sum(d for _, d in events)
     warm = {
         mode: [m for md, m, _, _ in results[0] if md == mode]
-        for mode in ("ag_rs", "ar", "ep")
+        for mode in ("ag_rs", "ar", "ep", "graph")
     }
     print(
         f"sizes that traced: ag_rs M_r {warm['ag_rs']}; ar M {warm['ar']}; ep rows per rank {warm['ep']}"
+        + (f"; graph capture M {warm['graph']}" if args.graph else "")
     )
     print(f"total trace time (rank 0): {total:.1f} s")
 

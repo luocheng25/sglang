@@ -21,7 +21,10 @@
 #   RADIX (on) | off   GRAPH (decode_only) | off   OVERLAP (1) | 0
 #   MEGA_LOCAL_TOKENS (8192)  rows one rank passes to one MegaMoE call (SGLANG_GFX942_MEGA_MOE_MAX_LOCAL_TOKENS)
 #   MEGA_TP_DECODE_AR (1) | 0  MOE=tp: decode's replicated rows on the comm_mode "ar" layer instead of ag_rs + AG
-#   MEGA_TP_STREAM_HSPLIT (0) | 1  MOE=tp: the stream-tier H-split of M_r 256-704 (aiter M8; +~25 GB per rank)
+#   MEGA_TP_STREAM_HSPLIT (1) | 0  MOE=tp: the stream-tier H-split of M_r 256-864 (aiter M16; no memory of its own
+#                          from M17: it reads the prefill H-split's w2h)
+#   MEGA_TP_W2H_ONLY (0) | 1  MOE=tp: both layer instances w2h_only (aiter M20-M24): ~0.6 GB less per layer per rank
+#                          (more KV pool), some tiers 1-11% slower
 #   SGLANG_LAUNCHER_DRY_RUN=1 prints the command and environment without starting the server.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -87,9 +90,11 @@ if [[ "$MOE" != base ]]; then
   export SGLANG_AMD_USE_FLYDSL_MEGA_MOE=1 SGLANG_GFX942_MEGA_MOE="$MOE"
   # tp: replicated decode rows on the layer's comm_mode "ar" instance (MEGA_TP_DECODE_AR=0: split into ag_rs + AG)
   export SGLANG_GFX942_MEGA_TP_DECODE_AR="${MEGA_TP_DECODE_AR:-1}"
-  # tp: the stream-tier H-split (TUNE's dp_stream_hsplit, M_r 256-704) off by default: its w2 copy costs ~25 GB per
-  # rank of KV pool (40 layers x ~624 MB) for a few percent on those batches (MEGA_TP_STREAM_HSPLIT=1: on)
-  export SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT="${MEGA_TP_STREAM_HSPLIT:-0}"
+  # tp: the stream-tier H-split (TUNE's dp_stream_hsplit, M_r 256-864) on: from aiter M17 it reads the prefill
+  # H-split's w2h (before, its own w2 copy cost ~25 GB per rank of KV pool); MEGA_TP_STREAM_HSPLIT=0: off
+  export SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT="${MEGA_TP_STREAM_HSPLIT:-1}"
+  # tp: MEGA_TP_W2H_ONLY=1 builds both instances w2h_only (no TP-layout w2: ~24 GB more KV pool per rank)
+  export SGLANG_GFX942_MEGA_TP_W2H_ONLY="${MEGA_TP_W2H_ONLY:-0}"
   export SGLANG_GFX942_MEGA_MOE_MAX_LOCAL_TOKENS="$MEGA_LOCAL_TOKENS"
   export MORI_SHMEM_HEAP_SIZE="${MORI_SHMEM_HEAP_SIZE:-16G}"
   MOE_ARGS=(--moe-a2a-backend megamoe)

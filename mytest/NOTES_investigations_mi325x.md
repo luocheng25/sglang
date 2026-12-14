@@ -15,7 +15,7 @@
 
 **修复**：
 
-1. `mega_moe_gfx942.py`：构建第一层 MoE 时，用全零输入把 TP 层在所有档上各跑一遍（ag_rs 115 个批量：1–32 逐个，之后约 8% 间隔，2^k 与 2^k + 1，1024 起每 256 一个；ar 87 个）。所有层共用编译结果，启动多约 42 s。ag_rs 每卡 ≥ 1024 行的批补齐到 256 的倍数（补齐行路由为 -1），H 切档的特化从“每个批量一个”变成 29 个，全部在预热里覆盖。开关 `SGLANG_GFX942_MEGA_TP_WARMUP`（默认开）。
+1. `mega_moe_gfx942.py`：构建第一层 MoE 时，用全零输入把 TP 层在所有档上各跑一遍（ag_rs 115 个批量：1–32 逐个，之后约 8% 间隔，2^k 与 2^k + 1，1024 起每 256 一个；ar 87 个）。所有层共用编译结果，启动多约 42 s。ag_rs 每卡 ≥ 1024 行的批补齐到 256 的倍数（补齐行路由为 -1），H 切档的特化从“每个批量一个”变成 29 个，全部在预热里覆盖。开关 `SGLANG_GFX942_MEGA_TP_WARMUP`（默认开）。12-14（M25）起预热改用层的 `prepare()`（含 CUDA graph 捕获里改走 stream 档的 decode 批），分桶改为按建层方式选区间、每倍程 8 个桶（[实现与优化记录](NOTES_optimizations_mi325x.md)第 8 节）。
 2. `env_dsv41.sh`：`TRITON_CACHE_AUTOTUNING=1`，autotune 结果写盘，之后的进程不再重测（同一台机器第一次仍要测一次）。附带效果：CUDA graph 捕获从约 30 s 降到 11 s。
 
 **验证**：
@@ -169,12 +169,12 @@ rocprof（每实例 16 条 32K decode；rank 0，ms / 步；集合通信和 Mega
 ## 6. 后续
 
 - 第 2 节的 SWA 前缀续用：在 radix cache 里为分叉点补算一个窗口的 SWA KV，避免首批请求退回到上一个 chunk 边界（sglang 通用改进）。
-- MegaMoE TP 的 H 切档按确切批量特化（`compile_push` / `compile_y`）：建议 aiter 侧改成运行时参数；本分支用 256 行分桶绕开。M8 的 stream H 切（M_r 257–704）也有一个 kernel 按确切批量特化，开启时用 64 行分桶绕开。
+- MegaMoE TP 的 H 切档按确切批量特化（`compile_push` / `compile_y` 等）：建议 aiter 侧改成运行时参数；本分支用分桶绕开（12-14 起每倍程 8 个桶，补齐 < 12.5%；默认构造每卡 256–864 与 ≥ 1409 行，`w2h_only` 5–1120 与 ≥ 1121 行）。
 - 严格 token-split decode：等效测量显示没有收益（[实现与优化记录](NOTES_optimizations_mi325x.md)第 3 节），暂不实施；若 decode 批量和 GEMM 权重读量的取舍变化（例如权重用 FP4 或更低精度），可以用 `profile_decode_pair.sh` 和同一节的方法复测。
 - `SGLANG_GFX942_HIP_SPARSE_SPLITK_HEAD_GROUPS=1` 在 prefill CP 的 late-layer tail 里卡住的原因还没查（本次用只作用于 decode 的新开关绕开了）。
 - decode 时 indexer 和 `wqkv_a` 仍在每卡全量计算，可以按 token 切分（不涉及权重读量），这也是 token-split decode 有可能占优的地方。
-- MegaMoE TP 的 M8 已包含在 M14c 里（12-13 测试）：stream 档的收尾量化和排序并进入口让 M_r 16–512 快 1.5–4%，但只影响短 extend，端到端在噪声以内；decode 走 ar，要看 ar 模式小 M 的进展。
-- M8 的 stream H 切在 kernel bench 里快 3–5%，端到端唯一用到它的两个用例却慢约 4%，原因未查（可能与 CP 的 KV all-gather 争用 SDMA / XGMI）；它还要多占每卡约 25 GB 显存，目前默认关闭（[实现与优化记录](NOTES_optimizations_mi325x.md)第 6 节）。
+- MegaMoE TP 的 ar 小批 decode：M25 的整层单 kernel（bs 2–6）和 graph 里 bs 10–16 改走 stream 档，让纯 decode TPOT 快 2–9%（12-14）；bs 1 与 7–9 仍是两个 kernel，是下一步可看的档。
+- stream H 切在 kernel bench 里快 3–5%，端到端唯一用到它的 prefill 场景 3 c4 却慢约 5%，M14c 与 M25 都是如此，原因未查（可能与 CP 的 KV all-gather 争用 SDMA / XGMI）。M17 起它不再多占显存，主配置 12-14 起打开（[实现与优化记录](NOTES_optimizations_mi325x.md)第 8 节）。要查可以用两个单实例（`MEGA_TP_STREAM_HSPLIT=0` / `1`）对比这一例。
 
 ## 复现
 

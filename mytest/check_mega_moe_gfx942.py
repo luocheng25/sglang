@@ -3,13 +3,15 @@ kernel trees imported next to the installed aiter, weights converted from SGLang
 replicated FP8 shared expert) against the FP32 reference of aiter's MegaMoE TP test, on DeepSeek-V4.1-Flash's shape
 over 4 GPUs (H 5120, 384 experts, top-6, I 2304, SwiGLU limit 10, routed scale 1.5). TP: the reference's intermediate
 quantized as on the path the layer ran (the tree's PATHS: FP8 per row, BF16 on the prefill tiers, BF16 per 1 x 128
-group on the H-split).
+group on the H-split, f32 per 1 x 128 group on the stream tier's H-split).
 
   tp: MegaMoeTPGfx942 ag_rs, every rank its own M_r rows, routed experts + the shared expert (last column).
   tp-ar: the same layer's comm_mode "ar" instance (SGLANG_GFX942_MEGA_TP_DECODE_AR: replicated decode rows, routed
          weights borrowed from the ag_rs one): every rank all W x M_r rows; also checks that every rank's output is
          bitwise the same.
   ep: MegaMoEGfx942 EP4 (96 experts per rank at the full I), routed experts only.
+
+  --w2h-only: the TP layers built w2h_only (SGLANG_GFX942_MEGA_TP_W2H_ONLY; the ar instance borrows the ag_rs one).
 
 Usage (GPUs 0-3 idle):  . mytest/env_dsv41.sh; python mytest/check_mega_moe_gfx942.py [--mode tp ep] [--tokens ...]
 """
@@ -77,18 +79,24 @@ def _replicated_shared(shared, group, world):
 
 
 def _mid(inst) -> str:
-    """The reference's intermediate for the path the TP layer just ran (as the tree's PATHS): FP8 per row on the decode
-    and stream tiers, BF16 on the prefill tiers, BF16 per 1 x 128 group of each rank's slice on the H-split's down_lm."""
+    """The reference's intermediate for the path the TP layer just ran (as the tree's PATHS / _mid): FP8 per row on the
+    decode and stream tiers, BF16 on the prefill tiers, BF16 per 1 x 128 group of each rank's slice on the H-split's
+    down_lm, f32 per such group on the stream tier's H-split (aiter M17: its Down labelled ..._g128)."""
     path = ">".join(getattr(inst, "last_path", ()))
+    if any(
+        k.startswith("a8w4_down_stream_h") and k.endswith("_g128")
+        for k in path.split(">")
+    ):
+        return "f32g"
     if "a8w4_down_lm" in path:
         return "bf16g"
     return "bf16" if "_prefill" in path else "row"
 
 
 def _reference_tp(T, raw, shared, x, tw, ids, mid):
-    """This rank's FP32 share of the TP layer's output with the intermediate ``mid`` (the tree's reference_rank; "bf16g"
-    as its _group_reference)."""
-    if mid != "bf16g":
+    """This rank's FP32 share of the TP layer's output with the intermediate ``mid`` (the tree's reference_rank;
+    "bf16g" / "f32g" as its _group_reference: the routed and, for "f32g", the shared mid per 1 x 128 group)."""
+    if mid not in ("bf16g", "f32g"):
         return T.reference_rank(SHAPE, raw, shared, x, tw, ids, mid=mid)
     s = T.SHAPES[SHAPE]
     k, limit = s.topk, T.LIMIT if s.ds else 0.0
@@ -101,9 +109,11 @@ def _reference_tp(T, raw, shared, x, tw, ids, mid):
         tw[:, :k],
         ids[:, :k],
         limit,
+        **({"bf16": False} if mid == "f32g" else {}),
     )
     h = T.quant_rows_fp8(x) @ T.dequant_fp8(*shared[:2]).T
-    y = T.quant_rows_fp8(T._swiglu(h, limit)) @ T.dequant_fp8(*shared[2:]).T
+    quant = T._quant_slice_groups if mid == "f32g" else T.quant_rows_fp8
+    y = quant(T._swiglu(h, limit)) @ T.dequant_fp8(*shared[2:]).T
     live = (ids[:, 0] >= 0) & (ids[:, -1] == s.E)
     return ref + y * torch.where(live, tw[:, -1].float(), 0.0).unsqueeze(-1)
 
@@ -164,6 +174,7 @@ def worker(rank, world, port, args, results):
             os.environ["SGLANG_GFX942_MEGA_TP_DECODE_AR"] = (
                 "1" if mode == "tp-ar" else "0"
             )
+            os.environ["SGLANG_GFX942_MEGA_TP_W2H_ONLY"] = "1" if args.w2h_only else "0"
             if mode.startswith("tp"):
                 layer = SimpleNamespace(
                     w13_weight=_param(raw["w1"].clone()),
@@ -310,8 +321,17 @@ def main():
     ap.add_argument(
         "--mode", nargs="+", default=["tp", "ep"], choices=["tp", "tp-ar", "ep"]
     )
+    # M_r: the tiers of aiter M25's default and w2h_only layers (tp-ar: M = 4 x M_r, up to 256)
     ap.add_argument(
-        "--tokens", nargs="+", type=int, default=[1, 4, 34, 256, 1024, 4096]
+        "--tokens",
+        nargs="+",
+        type=int,
+        default=[1, 3, 4, 13, 34, 256, 401, 864, 1024, 1120, 1280, 1536, 4096],
+    )
+    ap.add_argument(
+        "--w2h-only",
+        action="store_true",
+        help="TP layers w2h_only (SGLANG_GFX942_MEGA_TP_W2H_ONLY)",
     )
     args = ap.parse_args()
     world = 4

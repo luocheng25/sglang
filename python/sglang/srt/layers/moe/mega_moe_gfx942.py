@@ -26,15 +26,16 @@ The MoE input is this rank's own rows under prefill context parallelism (each CP
 shard) and under DP attention; with attention TP 1 and no DP (decode and non-CP extends under prefill CP) every
 rank holds all rows: each rank runs its contiguous share and the outputs are all-gathered back. With
 ``SGLANG_GFX942_MEGA_TP_DECODE_AR`` (tp) those replicated rows instead go whole into a second instance of the layer
-in ``comm_mode="ar"`` (every rank the same rows, every rank the whole output), which borrows the ag_rs instance's
-routed weights.
+in ``comm_mode="ar"`` (every rank the same rows, every rank the whole output), which reads the ag_rs instance's
+converted weights. ``SGLANG_GFX942_MEGA_TP_W2H_ONLY`` builds both instances ``w2h_only`` (w2 only in the H-split
+layout: ~0.6 GB less per layer per rank, some tiers slower).
 
 FlyDSL traces each kernel specialization on its first use in a process; the TP layer has a few per batch-size tier
-and, past its H-split edge (and in the stream-tier H-split where TUNE's dp_stream_hsplit is on), one per batch size.
-TP batches from ``_BUCKET_FROM`` rows per rank on are therefore padded to a multiple of ``_ROW_BUCKET`` (those of the
-stream-tier H-split to a multiple of ``_STREAM_BUCKET``), and ``SGLANG_GFX942_MEGA_TP_WARMUP`` runs the first layer
-over every tier and bucket at load time (``SGLANG_GFX942_MEGA_EP_WARMUP`` the EP layer over the same batch sizes).
-``SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT=0`` turns that H-split off (its w2 copy costs ~624 MB per layer per rank).
+and, on its H-splits (_PER_SIZE_ROWS), one per batch size. Those ag_rs batches are therefore padded to eight buckets
+an octave (_bucket_rows), and ``SGLANG_GFX942_MEGA_TP_WARMUP`` runs the first layer's ``prepare()`` over every tier
+and bucket at load time, the ar batches CUDA graph capture moves to the stream tier included
+(``SGLANG_GFX942_MEGA_EP_WARMUP`` the EP layer over the same batch sizes). ``SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT=0``
+turns the stream tier's H-split off.
 Both layers take their routing from the split-K router of the base MoE path and one Triton launch (_build_routes).
 
 The kernels come from two other aiter trees, ``$SGLANG_MEGA_TP_AITER_SRC`` and ``$SGLANG_MEGA_EP_AITER_SRC``, whose
@@ -78,21 +79,22 @@ _EP_OWN = re.compile(r"kernels\.mega_moe_gfx942(\.[\w.]+)?")
 _DEFAULT_LOCAL_TOKENS = 8192
 # The ar instance's max_local_tokens (replicated rows / world): decode batches up to 4x this take it.
 _AR_LOCAL_TOKENS = 256
-# TP batches of at least _BUCKET_FROM rows per rank are padded to a multiple of _ROW_BUCKET: the ag_rs kernels past
-# their H-split edge (M_r 1536 from M7) specialize per batch size, each new size a FlyDSL trace on its first use.
-_BUCKET_FROM = 1024
-_ROW_BUCKET = 256
-# With the stream-tier H-split on (TUNE's dp_stream_hsplit, aiter M8: M_r 256-704) one of its kernels specializes per
-# batch size too: those batches past its first are padded to a multiple of _STREAM_BUCKET.
-_STREAM_HSPLIT_ROWS = (256, 704)
-_STREAM_BUCKET = 64
+# Rows per rank of the ag_rs batches whose kernels specialize per batch size (each new size a FlyDSL trace of
+# ~0.1-0.3 s on its first use; mytest/megatp_compile_sweep.py on aiter M25): the stream tier's H-split (TUNE
+# dp_stream_hsplit, M_r 256-864; a w2h_only layer's whole stream tier, 5-1120) and the prefill H-split (dp_hsplit from
+# M_r 1409; a w2h_only layer's from 1121), by how the layer is built. _bucket_rows pads them within their range.
+_PER_SIZE_ROWS = {
+    "stream_hsplit": ((256, 864), (1409, None)),
+    "no_stream_hsplit": ((1409, None),),
+    "w2h_only": ((5, 1120), (1121, None)),
+}
 
 _LOADED: dict = {}
 _EP_STATE: dict = {}
 _TP_AR_LOGGED = False
 _TP_WARMED = False
 _TP_TUNED = False
-_STREAM_BUCKETED = False
+_PER_SIZE: tuple = ()  # the built TP layer's _PER_SIZE_ROWS entry
 
 
 def mode() -> str:
@@ -400,16 +402,18 @@ def _build_tp(layer) -> None:
         comm_mode="ag_rs",
         max_local_tokens=_max_local_tokens(),
     )
+    w2h_only = envs.SGLANG_GFX942_MEGA_TP_W2H_ONLY.get()
     layer._gfx942_mega_tp = tp.MegaMoeTPGfx942(
         cfg,
         **weights,
         group=group.device_group,
         cpu_group=group.cpu_group,
         device=w13.device,
+        **({"w2h_only": True} if w2h_only else {}),
     )
     if envs.SGLANG_GFX942_MEGA_TP_DECODE_AR.get():
         layer._gfx942_mega_tp_ar = _build_tp_ar(
-            tp, cfg, weights, layer._gfx942_mega_tp, group, w13.device
+            tp, cfg, weights, layer._gfx942_mega_tp, group, w13.device, w2h_only
         )
     del weights
     _release(
@@ -420,17 +424,21 @@ def _build_tp(layer) -> None:
         getattr(layer, "w2_weight_scale", None),
     )
     _release(getattr(layer, "w2_weight_scale_inv", None))
-    global _TP_WARMED, _STREAM_BUCKETED
-    if getattr(layer._gfx942_mega_tp, "_stream_hsplits", lambda: False)():
-        _STREAM_BUCKETED = True
+    global _TP_WARMED, _PER_SIZE
+    if w2h_only:
+        _PER_SIZE = _PER_SIZE_ROWS["w2h_only"]
+    elif getattr(layer._gfx942_mega_tp, "_stream_hsplits", lambda: False)():
+        _PER_SIZE = _PER_SIZE_ROWS["stream_hsplit"]
+    else:
+        _PER_SIZE = _PER_SIZE_ROWS["no_stream_hsplit"]
     if not _TP_WARMED and envs.SGLANG_GFX942_MEGA_TP_WARMUP.get():
         _TP_WARMED = True
         _warmup_tp(layer)
 
 
 def _tune_overrides(tp) -> None:
-    """SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT=0: turn TUNE's dp_stream_hsplit off before any layer is built (a layer
-    builds that H-split's w2 copy only where the tier is on; trees without it are left alone)."""
+    """SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT=0: turn TUNE's dp_stream_hsplit off before any layer is built (trees
+    without it are left alone)."""
     global _TP_TUNED
     if _TP_TUNED or envs.SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT.get():
         return
@@ -446,22 +454,22 @@ def _tune_overrides(tp) -> None:
             )
 
 
-def _bucket_rows(n: int) -> int:
-    """Rows per rank of a TP batch of n: from _BUCKET_FROM on, the next multiple of _ROW_BUCKET; past the first row of
-    the stream-tier H-split where it runs, the next multiple of _STREAM_BUCKET (the padding rows route nowhere)."""
-    lo, hi = _STREAM_HSPLIT_ROWS
-    if _STREAM_BUCKETED and lo < n <= hi:
-        b = -(-n // _STREAM_BUCKET) * _STREAM_BUCKET
-    elif n < _BUCKET_FROM:
-        return n
-    else:
-        b = -(-n // _ROW_BUCKET) * _ROW_BUCKET
-    return b if b <= _max_local_tokens() else n
+def _bucket_rows(n: int, per_size=None) -> int:
+    """Rows per rank of a TP batch of n: in a range of ``per_size`` (default the built layer's _PER_SIZE), the next of
+    eight buckets an octave (padding < 12.5%; the padding rows route nowhere), at most the range's last row and
+    max_local_tokens; else n."""
+    for lo, hi in _PER_SIZE if per_size is None else per_size:
+        if lo <= n and (hi is None or n <= hi):
+            step = 1 << max(0, (n - 1).bit_length() - 4)
+            cap = _max_local_tokens() if hi is None else min(hi, _max_local_tokens())
+            return max(n, min(-(-n // step) * step, cap))
+    return n
 
 
-def _warmup_sizes(top: int) -> list:
-    """Batch sizes up to top that reach every tier of the TP layer: all up to 32, then ~8% apart, 2^k and 2^k + 1,
-    and every bucket."""
+def _warmup_sizes(top: int, per_size=()) -> list:
+    """Batch sizes up to top that reach every tier of a layer: all up to 32, then ~8% apart, 2^k and 2^k + 1; with
+    ``per_size`` (the TP ag_rs layer's ranges) every bucket of those ranges, else (EP, the ar instance) every multiple of
+    256 from 1024 in place of the larger ones."""
     sizes, m, k = set(range(1, 33)), 32.0, 32
     while m < top:
         m *= 1.08
@@ -469,40 +477,37 @@ def _warmup_sizes(top: int) -> list:
     while k <= top:
         sizes.update((k, k + 1))
         k *= 2
-    sizes = {_bucket_rows(s) for s in sizes if s <= top}
-    sizes.update(range(_BUCKET_FROM, top + 1, _ROW_BUCKET))
-    if _STREAM_BUCKETED:
-        lo, hi = _STREAM_HSPLIT_ROWS
-        sizes.update(range(lo + _STREAM_BUCKET, hi + 1, _STREAM_BUCKET))
-    return sorted(s for s in sizes if s <= top)
+    sizes = {s for s in sizes if s <= top}
+    if not per_size:
+        return sorted({s for s in sizes if s < 1024} | set(range(1024, top + 1, 256)))
+    for lo, hi in per_size:
+        sizes.update(range(lo, min(top, hi or top) + 1))
+    return sorted({_bucket_rows(s, per_size) for s in sizes})
 
 
 def _warmup_tp(layer) -> None:
-    """Run the first TP layer once per batch-size tier at load time (collective, every rank in step). FlyDSL 0.5.3
-    traces a kernel's Python body on its first use in a process, before any cache lookup: seconds per tier, which
-    otherwise stall the first prefill that reaches a tier (~10 s on every rank of the instance). The compiled
-    kernels are shared by every layer; the decode sizes CUDA graph capture runs again later."""
+    """Compile and run once every kernel of the first TP layer's batches at load time (collective, every rank in
+    step): ``prepare()`` of the ag_rs instance over _warmup_sizes and of the ar one over its batches' rows per rank,
+    which also runs the batches CUDA graph capture moves to another tier (aiter M19 / M25: ar M 10-16) on that tier,
+    else they would trace inside the capture. FlyDSL 0.5.3 traces a kernel's Python body on its first use in a
+    process, before any cache lookup: seconds per tier, which otherwise stall the first prefill that reaches a tier
+    (~10 s on every rank of the instance). The compiled kernels are shared by every layer."""
     import time
 
     t0, n = time.perf_counter(), 0
     for inst in (layer._gfx942_mega_tp, getattr(layer, "_gfx942_mega_tp_ar", None)):
         if inst is None:
             continue
-        cfg, dev = inst.cfg, inst.device
-        k, top = (
-            cfg.topk,
-            cfg.max_local_tokens * (cfg.world_size if cfg.comm_mode == "ar" else 1),
-        )
-        for m in _warmup_sizes(top):
-            x = torch.zeros((m, cfg.model_dim), dtype=torch.bfloat16, device=dev)
-            rows = torch.arange(m, dtype=torch.int32, device=dev).unsqueeze(1)
-            cols = torch.arange(k, dtype=torch.int32, device=dev).unsqueeze(0)
-            shared = torch.full((m, 1), cfg.experts, dtype=torch.int32, device=dev)
-            route = torch.cat([(rows * 7 + cols * 61) % cfg.experts, shared], 1)
-            weights = torch.full((m, k + 1), 1.0 / k, dtype=torch.float32, device=dev)
-            inst.forward(x, weights, route, out=torch.empty_like(x))
-            n += 1
-        torch.cuda.synchronize(dev)
+        cfg = inst.cfg
+        if cfg.comm_mode == "ar":
+            w = cfg.world_size
+            sizes = _warmup_sizes(cfg.max_local_tokens * w)
+            local = sorted({-(-m // w) for m in sizes})
+            n += len({m for t in local for m in range((t - 1) * w + 1, t * w + 1)})
+        else:
+            local = _warmup_sizes(cfg.max_local_tokens, _PER_SIZE)
+            n += len(local)
+        inst.prepare(local)
     torch.cuda.empty_cache()
     logger.info(
         "MegaMoE gfx942 tp: warmed up %d batch sizes in %.1f s",
@@ -511,19 +516,39 @@ def _warmup_tp(layer) -> None:
     )
 
 
-def _build_tp_ar(tp, cfg, weights, dp_layer, group, device):
+def _build_tp_ar(tp, cfg, weights, dp_layer, group, device, w2h_only=False):
     """The layer again in comm_mode "ar" for replicated rows: every rank passes all rows and gets the whole output.
-    The routed weights convert the same in both modes (ar only appends the shared expert's tail to w2_scale), so the
-    ar instance takes the ag_rs instance's tensors and the copy it converted is dropped."""
+    It reads the ag_rs instance's converted weights (aiter M24's ``weights_from``: nothing converted or copied).
+    Trees before it convert the routed weights the same in both modes (ar only appends the shared expert's tail to
+    w2_scale), so the ar instance takes the ag_rs instance's tensors and the copy it converted is dropped."""
+    import dataclasses
+    import inspect
+
+    ar_cfg = dataclasses.replace(cfg, comm_mode="ar", max_local_tokens=_AR_LOCAL_TOKENS)
+    common = dict(group=group.device_group, cpu_group=group.cpu_group, device=device)
+    if "weights_from" in inspect.signature(tp.MegaMoeTPGfx942).parameters:
+        ar = tp.MegaMoeTPGfx942(
+            ar_cfg,
+            weights_from=dp_layer,
+            **({"w2h_only": True} if w2h_only else {}),
+            **common,
+        )
+    else:
+        ar = _build_tp_ar_copy(tp, ar_cfg, weights, dp_layer, common)
+    global _TP_AR_LOGGED
+    if not _TP_AR_LOGGED:
+        _TP_AR_LOGGED = True
+        logger.info(
+            "MegaMoE gfx942 tp: replicated rows (decode) up to %d go whole into a comm_mode ar instance",
+            _AR_LOCAL_TOKENS * cfg.world_size,
+        )
+    return ar
+
+
+def _build_tp_ar_copy(tp, ar_cfg, weights, dp_layer, common):
     import dataclasses
 
-    ar = tp.MegaMoeTPGfx942(
-        dataclasses.replace(cfg, comm_mode="ar", max_local_tokens=_AR_LOCAL_TOKENS),
-        **weights,
-        group=group.device_group,
-        cpu_group=group.cpu_group,
-        device=device,
-    )
+    ar = tp.MegaMoeTPGfx942(ar_cfg, **weights, **common)
     mine, theirs = ar._weights, dp_layer._weights
     shared = {}
     for name in ("w1", "w1_delta", "w1_scale", "w2", "w2_delta"):
@@ -541,13 +566,6 @@ def _build_tp_ar(tp, cfg, weights, dp_layer, group, device):
             )
         shared[name] = b
     ar._weights = dataclasses.replace(mine, **shared)
-    global _TP_AR_LOGGED
-    if not _TP_AR_LOGGED:
-        _TP_AR_LOGGED = True
-        logger.info(
-            "MegaMoE gfx942 tp: replicated rows (decode) up to %d go whole into a comm_mode ar instance",
-            _AR_LOCAL_TOKENS * cfg.world_size,
-        )
     return ar
 
 

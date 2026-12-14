@@ -1126,9 +1126,13 @@ class Envs:
     # TP: run the first layer once per batch-size tier at load time (FlyDSL traces every kernel specialization on
     # its first use in a process: ~10 s stalls on the first prefills otherwise).
     SGLANG_GFX942_MEGA_TP_WARMUP = EnvBool(True)
-    # TP: keep TUNE's stream-tier H-split of the ag_rs layer (dp_stream_hsplit, M_r 256-704, from aiter M8); off:
-    # those batches take the TP path and the layer skips that H-split's w2 copy (~624 MB per layer per rank).
+    # TP: keep TUNE's stream-tier H-split of the ag_rs layer (dp_stream_hsplit, M_r 256-864 from aiter M16); off:
+    # those batches take the TP path. From aiter M17 it reads the prefill H-split's w2h (no memory of its own;
+    # before that, a w2 copy of ~624 MB per layer per rank).
     SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT = EnvBool(True)
+    # TP: build both instances w2h_only (aiter M20-M24: w2 only in the H-split layout, which every tier reads; the ar
+    # instance borrows the ag_rs one's weights): ~0.6 GB less per layer per rank, some tiers 1-11% slower.
+    SGLANG_GFX942_MEGA_TP_W2H_ONLY = EnvBool(False)
     # EP: run the layer once per batch-size tier at load time (as SGLANG_GFX942_MEGA_TP_WARMUP).
     SGLANG_GFX942_MEGA_EP_WARMUP = EnvBool(True)
     SGLANG_AITER_MEGA_EPLB_PREFILL_ONLY = EnvBool(False)

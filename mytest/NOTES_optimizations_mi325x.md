@@ -6,12 +6,12 @@
 
 | 文件 | 内容 |
 |---|---|
-| `python/sglang/srt/layers/moe/mega_moe_gfx942.py`（新） | gfx942 MegaMoE 接入：从两棵 aiter 树（`$SGLANG_MEGA_TP_AITER_SRC`、`$SGLANG_MEGA_EP_AITER_SRC`）并排加载 kernel；TP/EP 权重转换（含 shared expert 切片）；CP 下直接用本卡的行；decode（行复制）时 TP 走 ar 实例（`SGLANG_GFX942_MEGA_TP_DECODE_AR=1`，借用 ag_rs 实例的权重，第 5 节），否则按行切分再 all-gather。[问题调查与修复](NOTES_investigations_mi325x.md)中的修复：加载时预热所有档（`SGLANG_GFX942_MEGA_TP_WARMUP`）、每卡 ≥ 1024 行的批补齐到 256 的倍数、TP 路由改为 split-K router + 一个 Triton kernel（`_routes_kernel`）。12-13：stream H 切开关（`SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT`，开启时这一档补齐到 64 行的倍数，第 6 节）；EP 改用与 TP 相同的路由和加载时预热（`SGLANG_GFX942_MEGA_EP_WARMUP`，第 7 节） |
-| `layers/moe/mega_moe_flydsl.py`、`models/deepseek_v2.py`、`arg_groups/overrides.py`、`environ.py` | `--moe-a2a-backend megamoe` 在 `SGLANG_GFX942_MEGA_MOE=tp|ep` 时转到上面的实现；TP 模式保留 `--ep-size 1`；新增环境变量 `SGLANG_GFX942_MEGA_TP_DECODE_AR`（默认关，`launch_server_c.sh` 对 `MOE=tp` 默认打开）、`SGLANG_GFX942_MEGA_TP_WARMUP`（默认开）、`SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT`（默认开即上游 TUNE，`launch_server_c.sh` 默认关）和 `SGLANG_GFX942_MEGA_EP_WARMUP`（默认开）；`mytest/env_dsv41.sh` 设 `TRITON_CACHE_AUTOTUNING=1`，MegaMoE TP 树默认 M14c |
+| `python/sglang/srt/layers/moe/mega_moe_gfx942.py`（新） | gfx942 MegaMoE 接入：从两棵 aiter 树（`$SGLANG_MEGA_TP_AITER_SRC`、`$SGLANG_MEGA_EP_AITER_SRC`）并排加载 kernel；TP/EP 权重转换（含 shared expert 切片）；CP 下直接用本卡的行；decode（行复制）时 TP 走 ar 实例（`SGLANG_GFX942_MEGA_TP_DECODE_AR=1`，借用 ag_rs 实例的权重，第 5 节），否则按行切分再 all-gather。[问题调查与修复](NOTES_investigations_mi325x.md)中的修复：加载时预热所有档（`SGLANG_GFX942_MEGA_TP_WARMUP`）、每卡 ≥ 1024 行的批补齐到 256 的倍数、TP 路由改为 split-K router + 一个 Triton kernel（`_routes_kernel`）。12-13：stream H 切开关（`SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT`，开启时这一档补齐到 64 行的倍数，第 6 节）；EP 改用与 TP 相同的路由和加载时预热（`SGLANG_GFX942_MEGA_EP_WARMUP`，第 7 节）。12-14（M25，第 8 节）：ar 实例用上游的 `weights_from` 读 ag_rs 实例的权重；加载时预热改用层的 `prepare()`（含 CUDA graph 捕获里改走 stream 档的 decode 批）；分桶按建层方式选区间、每倍程 8 个桶；`w2h_only` 开关（`SGLANG_GFX942_MEGA_TP_W2H_ONLY`） |
+| `layers/moe/mega_moe_flydsl.py`、`models/deepseek_v2.py`、`arg_groups/overrides.py`、`environ.py` | `--moe-a2a-backend megamoe` 在 `SGLANG_GFX942_MEGA_MOE=tp|ep` 时转到上面的实现；TP 模式保留 `--ep-size 1`；新增环境变量 `SGLANG_GFX942_MEGA_TP_DECODE_AR`（默认关，`launch_server_c.sh` 对 `MOE=tp` 默认打开）、`SGLANG_GFX942_MEGA_TP_WARMUP`（默认开）、`SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT`（默认开即上游 TUNE；`launch_server_c.sh` 12-13 默认关，12-14 起默认开）、`SGLANG_GFX942_MEGA_TP_W2H_ONLY`（默认关）和 `SGLANG_GFX942_MEGA_EP_WARMUP`（默认开）；`mytest/env_dsv41.sh` 设 `TRITON_CACHE_AUTOTUNING=1`，MegaMoE TP 树默认 M25 |
 | `kernels/ops/gemm/fp8_kernel.py` | HIP 上按调优配置使用已有的 split-K / swap-AB 块量化 FP8 kernel |
 | `kernels/ops/attention/dsv4/triton_sparse_decode/triton_mla_kernels_decode_fused.py` | `SGLANG_GFX942_HIP_SPARSE_DECODE_HEAD_GROUPS=1`（默认关闭）：CUDA graph 中 > 16 头的 decode 走 HIP head-group kernel（第 3 节） |
 | `kernels/ops/gemm/configs/*AMD_Instinct_MI325X*block_shape=[32, 32].json`（15 个） | MI325X 上 V4.1 32×32 块量化线性层的调优配置（第 2 节） |
-| `mytest/` | 启动脚本（`launch_server_c.sh`、`launch_2x4_c.sh`）、MegaMoE 独立校验（`check_mega_moe_gfx942.py`，含 `tp-ar`）、GEMM 调优、压测子集（`run_subset.sh`）、对比表（`compare_results.py`、`compare_two.py`、`summary_ratios.py`、`export_results_csv.py`）、MegaMoE TP 两版 kernel A/B（`bench_megatp_versions.sh`）、单实例纯 decode A/B（`probe_decode_single.sh`）、预热后补测（`rerun_firstwave.sh`）、调度器停顿抓栈（`stall_watch.py`）、MegaMoE 编译扫描（`megatp_compile_sweep.py`）、decode kernel 剖析（`profile_decode_cmp.sh`）、逐请求 TTFT（`ttft_details.sh`、`ttft_waves.py`）、路由 kernel 单测（`test_mega_routes.py`）、全部配置顺序重测（`rerun_all.sh`）；评测文档脚本的副本（支持多实例逐个 flush / 预热） |
+| `mytest/` | 启动脚本（`launch_server_c.sh`、`launch_2x4_c.sh`）、MegaMoE 独立校验（`check_mega_moe_gfx942.py`，含 `tp-ar`）、GEMM 调优、压测子集（`run_subset.sh`）、对比表（`compare_results.py`、`compare_two.py`、`summary_ratios.py`、`export_results_csv.py`）、MegaMoE TP 两版 kernel A/B（`bench_megatp_versions.sh`）、单实例纯 decode A/B（`probe_decode_single.sh`）、预热后补测（`rerun_firstwave.sh`）、调度器停顿抓栈（`stall_watch.py`）、MegaMoE 编译扫描（`megatp_compile_sweep.py`）、decode kernel 剖析（`profile_decode_cmp.sh`）、逐请求 TTFT（`ttft_details.sh`、`ttft_waves.py`）、路由 kernel 单测（`test_mega_routes.py`）、全部配置顺序重测（`rerun_all.sh`）、MegaMoE 接入的一键校验（`validate_megatp.sh`）；评测文档脚本的副本（支持多实例逐个 flush / 预热） |
 
 ## 2. 块量化 FP8 GEMM 调优
 
@@ -340,7 +340,7 @@ w2s 与 w2h 的数值相同，只是布局不同：stream 档的 mid 按来源�
 
 ### sglang 侧
 
-- `SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT`（默认 1，即上游 TUNE）；设为 0 时在建层之前把 TUNE 的 `dp_stream_hsplit` 关掉（`_tune_overrides`），层就不建 w2s，这一档回到 TP 路径，M8 的另外两项仍然生效。`launch_server_c.sh` 默认 `MEGA_TP_STREAM_HSPLIT=0`，这是本报告的主配置。
+- `SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT`（默认 1，即上游 TUNE）；设为 0 时在建层之前把 TUNE 的 `dp_stream_hsplit` 关掉（`_tune_overrides`），层就不建 w2s，这一档回到 TP 路径，M8 的另外两项仍然生效。`launch_server_c.sh` 默认 `MEGA_TP_STREAM_HSPLIT=0`，这是 12-13 的主配置（12-14 起默认 1，第 8 节）。
 - 开启 stream H 切时，它的一个 kernel 按确切批量特化（编译扫描：M_r 257–704 每个新尺寸追踪 1 个 kernel，约 0.13 s），所以这一档的批补到 64 行的倍数（`_STREAM_BUCKET`），7 个桶都在加载时预热。关闭时，预热之后 M_r 1–4096 的所有尺寸都不再追踪（H 切档仍按 256 行分桶，同 M7）。
 - `env_dsv41.sh` 默认指向 M14c（`/sgl-workspace/aiter-megatp-m14`）。加载器和 ar 实例借用权重的逻辑都不用改。
 
@@ -441,7 +441,7 @@ MoE kernel 快 2–4%，但 MoE 只占一个 16K prefill 块的约 22%，折算�
   - 各卡随机错开 0–4 ms 进入，每批跑两次，每 10 批与参考比对一次；
   - 每次调用之后跑一次 ar 实例，检查它是否受到干扰。
 
-**结论**：stream H 切在端到端没有收益，还要占掉 79% 的 KV 容量，所以主配置关闭（`launch_server_c.sh` 默认 `MEGA_TP_STREAM_HSPLIT=0`），M14c 的其余改动保留。
+**结论**（12-13）：stream H 切在端到端没有收益，还要占掉 79% 的 KV 容量，所以主配置关闭（当时 `launch_server_c.sh` 默认 `MEGA_TP_STREAM_HSPLIT=0`），M14c 的其余改动保留。M17 起它不再多占显存，12-14 起打开（第 8 节）。
 
 ## 7. EP 接入层与 TP 对齐
 
@@ -475,6 +475,124 @@ TP 侧同类开销修复前约占 decode TPOT 的 12%（[问题调查与修复](
 - shared expert 在 kernel 外不切分计算；small_M kernel 要占满整卡，不能与 shared expert 并行；
 - kernel 是 12-12 的评估分支，没有 MegaMoE TP 那样针对这个形状的多轮优化。
 
+## 8. MegaMoE TP 版本：M14c → M25（stream H 切不再多占显存、w2h_only）
+
+M25（`30f5a30c5`，12-14 测试时的最新版）在 M14c 之上的改动：
+
+- **M16**（`2b628bb13`）与 **M23**（`b1c80eb44`）：ag_rs 每卡 705–1535 行重新分档。stream H 切延到 864，865–1408 走 `Down_tp`（x 全部由 SDMA 收集），1409 起走 H 切（原来是 1536）。上游同窗测量快 4–10%。这一段对应每实例一次 2.8K–6K 新 token 的 extend。
+- **M17**（`8de61be59`，M15 的后续）：stream H 切改读大 M H 切的 w2h（mid 按每卡 I 切片的 1×128 组量化），删掉了第 6 节那份 624 MB 的 w2s。sglang 的层每层每卡 w2 共 1.232 GB，与关闭时相同：**打开 stream H 切不再多占显存**。
+- **M18**（`7781b581f`）：ar 的 decode 档（M 2–6）Gate/Up 与 Down 合成一个 kernel。Down 先发出权重读，再等 mid。上游在 CUDA graph 下测得 M4 的 MoE 层 ×0.94–0.95，输出逐位不变。
+- **M19 / M25**（`82f886d4b` / `30f5a30c5`）：CUDA graph 捕获里，ar 的 M 10–16 改走 stream 档；eager 仍走 decode 档到 16。上游测得的 MoE：bs 10–12 在 sglang 一步 decode 一张图的层间上下文里是原来的 ×0.88–0.93（M25）；13–16 在 CUDA graph 下是 ×0.82–0.96（M19，随计时口径不同）。代价是这几个 bs 的 graph 重放与 eager 不再逐位相同，只在判据内一致。层的 `prepare()` 会把这些批在 stream 档上预跑一遍。
+- **M20–M22**（`3e9a84c08` / `f2192dc66` / `4e674240c`）：构造选项 `w2h_only`，不建 TP 排法的 w2，各档都读 w2h。
+  - ar：decode 档用读 w2h 的整层单 kernel，过了 decode 档走 stream 档 H 切。
+  - ag_rs：decode 档用单 kernel 的 DP 版；5–1120 行走 stream H 切；1121 起走 prefill H 切。
+  - 上游实测代价（÷ 默认构造）：ar bs 1 慢 1.5–4%，bs 2–136 持平；ag_rs 每卡 1–4 行 bench 慢 3–8%，5–64 行慢 3–11%，1024 行慢约 3.5%，偏斜路由下 1121–1408 慢 4–6%。
+- **M24**（`1ae5f6dd8`）：
+  - 权重按 expert 分块转换，构造峰值和分配器碎片都下降；
+  - 新增构造参数 `weights_from`：ar 实例直接读 ag_rs 实例转换好的权重，不转换、不复制。
+- M16a：只改测试。
+
+### sglang 侧
+
+- **ar 实例**：改用 `weights_from=ag_rs 实例`。之前是先自己转换一份，再换成 ag_rs 实例的张量。
+- **加载时预热**：改用层的 `prepare()`。ag_rs 按 `_warmup_sizes`；ar 按 M ≤ 1024 各批的每卡行数，`prepare()` 会顺带在 stream 档上预跑 graph 捕获时会改走 stream 档的 M 10–16。不这样做的话，这些 kernel 会在 CUDA graph 捕获里第一次编译。
+- **分桶按建层方式选区间**（`_PER_SIZE_ROWS`，来自下面的编译扫描）：
+
+  | 建层方式 | 按尺寸逐个特化的每卡行数 |
+  |---|---|
+  | 默认 + stream H 切（主配置） | 256–864、≥ 1409 |
+  | 默认，stream H 切关闭 | ≥ 1409 |
+  | `w2h_only` | 5–1120、≥ 1121 |
+
+  区间内补到每个倍程 8 个桶中的下一个（补齐 < 12.5%，不跨出区间）。这替代了原来的 64 行桶（M_r 257 补到 320，+25%）和 1024 起的 256 行桶（1025 补到 1280）。`w2h_only` 若仍用 64 行桶，5 行的短 extend 要补到 64 行。区间外不补齐。EP 和 ar 实例的预热尺寸不变。
+- **开关**：
+  - `SGLANG_GFX942_MEGA_TP_W2H_ONLY`（新，默认关）：两个实例都按 `w2h_only` 建；
+  - `launch_server_c.sh`：`MEGA_TP_STREAM_HSPLIT` 默认改为 1，新增 `MEGA_TP_W2H_ONLY`；
+  - `env_dsv41.sh` 默认指向 M25（`/sgl-workspace/aiter-megatp-m25`）。
+- **工具**：
+  - `check_mega_moe_gfx942.py`：增加 `f32g` 参考（stream H 切的 mid 从 f32 按 1×128 组量化，同上游 M16a）和 `--w2h-only`；
+  - `megatp_compile_sweep.py`：增加新档界、`--bucket`（按 `forward()` 的补齐方式）、`--graph`（逐个捕获 sglang 的 21 个 decode 图）和 `--w2h-only`；
+  - 新增 `validate_megatp.sh`，依次跑路由单测、数值校验和编译扫描。
+
+### 数值校验
+
+`validate_megatp.sh` 在 MI325X 上全部通过（各卡最大值）：
+
+| 档（每卡行数） | 默认构造 | `w2h_only` |
+|---|---|---|
+| ag_rs decode / stream（1–34） | calc_diff ≤ 4.2e-6 | ≤ 2.8e-6 |
+| ag_rs stream H 切（`f32g`） | ≤ 2.9e-6（256–864） | ≤ 2.9e-6（5–1120） |
+| ag_rs `Down_tp` / prefill H 切 | 3.1–3.2e-4，err/max ≤ 0.029（1024–4096） | 3.2e-4，≤ 0.027（1280–4096） |
+| ar（M 4–1024） | ≤ 4.3e-6，各卡逐位相同 | ≤ 2.8e-6，各卡逐位相同 |
+
+上游判据是 calc_diff ≤ 1e-3、err/max ≤ 0.045。EP 与路由单测（逐位一致）也都通过。上游自己的 basic 用例（`-m basic -k ds_`，39 例）在 MI325X 上全部通过（115 s）。它们覆盖默认构造、`w2h_only` 和借权重层的每条路径的首行（核路径、各卡与两次调用逐位、补齐行为 0），以及工作区填垃圾后的复跑。运行环境与 `bench_megatp_versions.sh` 相同（`/opt/venv`，见复现）。
+
+### 编译与预热
+
+`megatp_compile_sweep.py`，预热关闭、不补齐时看哪些尺寸会追踪：
+- 默认构造（stream H 切开启）：256–864 与 1409 起每个新尺寸追踪 1 / 3 个 kernel（约 0.03–0.3 s）；865–1408（`Down_tp`）与 ar 只在档的第一个尺寸追踪；
+- `w2h_only`：5–1120 与 1121 起每个新尺寸都追踪。
+
+按上表分桶并预热之后，两种构造在 ag_rs 1–4096（含全部档界）、ar 1–1024 都不再追踪。sglang 的 21 个 decode 图（bs 1–136）逐个捕获，捕获中追踪 0 次，错误位 0。捕获里走的路径：
+- 默认构造：bs 2 / 4 是 M18 的整层单 kernel，bs 12 起是 stream 档；
+- `w2h_only`：bs ≤ 8 是读 w2h 的整层单 kernel，bs 12 起是 ar 的 stream H 切。
+
+### 显存
+
+| 每卡 / 每实例 | M14c，stream H 切关闭 | M14c，stream H 切开启 | **M25 默认构造，stream H 切开启（主配置）** | M25 `w2h_only` |
+|---|---|---|---|---|
+| 加载后占用 | 163.35 GB | 186.68 GB | **160.93 GB** | 137.91 GB（−23.0） |
+| 每实例 KV 池 | 19.53M | 4.18M | **21.12M（+8%）** | 36.24M（+72%） |
+| 加载时预热 | 202 个尺寸，44 s | 184 个尺寸，54 s | 333 个尺寸（含 ar 的每个 M），38 s | 313 个尺寸，38 s |
+
+M25 主配置比 M14c 关闭时还少 2.4 GB：M24 分块转换减少了碎片，ar 实例借权重也不再先转换一份。`w2h_only` 再少 23.0 GB，即 40 层 × 约 0.58 GB 的 TP 排法 w2（上游估计每层每卡 596 MB），每实例 KV 池 +72%。按 128K 上下文计，每实例可同时容纳的请求从约 161 条增到约 276 条。本次测试负载最大约每实例 110 万 token，两种构造都远远放得下，所以端到端数据里体现不出 KV 容量的差别。
+
+### 端到端
+
+2×4 全量子集（12-14），每个配置独占 8 卡。
+
+**M14c，stream H 切关闭（12-13，`c2x4_tp_m14`）→ M25 主配置（`c2x4_tp_m25`）**，各组比值的中位数（范围）：
+
+| 场景 | TTFT | TPOT | 吞吐 |
+|---|---|---|---|
+| 混合服务 c8 | P90 ×1.009（×1.002–1.025） | ×0.981（×0.978–0.986） | output ×1.014（×1.006–1.020） |
+| 高并发 | — | — | output ×1.001（×0.998–1.043） |
+| 纯 prefill | mean ×1.001（×0.98–1.06） | — | ×0.998（×0.947–1.019） |
+| 纯 decode | — | ×0.980（×0.905–0.997） | output ×1.012（×1.00–1.09） |
+
+- **纯 decode 按每实例的批量看**（每实例的并发是总并发的一半；CUDA graph 按 bs 捕获）：
+  - bs 2（c4）×0.975 / ×0.997，bs 4（c8）×0.953 / ×0.986：M18 的整层单 kernel；
+  - bs 8（c16）×0.995 / ×0.995：仍是两个 kernel，没有变化；
+  - bs 16（c32）×0.905 / ×0.908：M19 / M25 在 graph 里改走 stream 档。上游在 CUDA graph 下测得这一档 MoE ×0.82–0.88（M16）。按 bs 16 时 MoE 约占 decode 一步的 36%（[问题调查与修复](NOTES_investigations_mi325x.md)第 3 节的剖析）折算，TPOT 应快 4–6.5%，实测快约 9.5%，差额没有拆分。
+- **混合服务**：每实例 4 条并发，decode 批 ≤ 4，走 M18 的单 kernel，TPOT 快约 2%；TTFT P90 慢 0–2.5%，吞吐仍 +1.4%。
+- **高并发**：32K c32 吞吐 ×1.043（TTFT P90 14.15 → 13.17 s）。32K c64 的 TTFT P90 与 TPOT 又一次此消彼长（26.45 → 18.35 s、29.13 → 33.72 ms），吞吐不变，与 M7 → M14c 时方向相反，说明这一例的 TTFT / TPOT 分配本身不稳定。
+- **纯 prefill**：只有场景 3 c4 慢（×0.947，TTFT 0.20 → 0.21 s），其余 19 例在 ±2% 以内。
+  - 这一例每实例 2 条并发、每条约 2K 新 token：单条 extend 时每卡 512 行，正是 stream H 切的档。12-13 的 M14c 开关对比里，打开后这一例同样慢（×0.955），而 kernel bench 在 512 行快 3%。
+  - 原因仍未查清；可能是 stream H 切额外的 SDMA 传输和跨卡推送与 CP 的 KV all-gather 争用。两版之间还有 M16 等改动，没有单独拆分。
+- **KV 池**：19.53M → 21.12M（+8%），见上节。
+- **正确性**：17.68/1k，severe 0，needle 9/9。
+
+**M25 默认构造 → `w2h_only`（`c2x4_tp_m25w2h`）**，各组比值的中位数（范围）：
+
+| 场景 | TTFT | TPOT | 吞吐 |
+|---|---|---|---|
+| 混合服务 c8 | P90 ×1.000（×0.997–1.008） | ×1.003（×1.002–1.004） | output ×0.998（×0.995–1.000） |
+| 高并发 | P90 ×1.001（×0.72–1.50） | ×0.997（×0.81–1.11） | output ×1.000（×0.998–1.004） |
+| 纯 prefill | mean ×0.999（×0.986–1.063） | — | ×0.999（×0.938–1.014） |
+| 纯 decode | — | ×1.001（×0.988–1.007） | output ×0.997（×0.852–1.015） |
+
+- **测量过程**：混合服务和高并发在第一次部署里测完（02:37–03:17）。开始纯 prefill 时会话中断，部署被一起终止。03:25 重新部署后，补测了纯 prefill 和纯 decode（`rerun_all.sh` 的 `ONLY_PARTS="prefill decode" CHECKS=0`）。两次部署的加载显存、KV 池和预热都相同。
+- **单例偏差**：
+  - 纯 decode 20K/350 c4：output tok/s ×0.852，TPOT ×0.988。
+    - 服务端日志显示，并发名额在 03:52:09 前后都已空出，但 16 条请求里的最后一条到 03:52:11 才到达实例 g1，而且正好在同一连接上的前一条请求结束之后。它的 TTFT 约 1.9 s，实例本身没有停顿。
+    - router 没有日志，无法确认延迟出在 router 还是客户端；与 kernel 无关。
+  - 纯 prefill 32K 命中 90% c4：×0.938（TTFT 0.27 → 0.29 s），单次测量。同一例 M25 默认对 M14c 是 ×1.019，这类 TTFT 只有零点几秒的用例波动有几个百分点。
+  - 高并发 32K c32 / c64：TTFT P90 与 TPOT 此消彼长（×0.72 / ×1.11，×1.50 / ×0.81），吞吐 ×0.998 / ×0.999，与前几次对比里这一例的表现相同。
+- **与上游实测的代价对照**：上游测得 ar bs 1 慢 1.5–4%，ag_rs 每卡 1–64 行慢 3–11%。本子集 decode 每实例 bs ≥ 2，没有 bs 1；每卡 ≤ 64 行的短 extend 只出现在纯 decode 每条请求开头（256 token，每卡 64 行），只影响 TTFT，不计入 TPOT。
+- **正确性**：17.27/1k，severe 0，needle 9/9。
+
+**结论**：本子集上 `w2h_only` 的 KV 池多 72%，性能与默认构造持平。需要更大 KV 池（长上下文、高并发、更多前缀缓存）时建议打开（`MEGA_TP_W2H_ONLY=1`）。主配置仍用默认构造（上游默认）。
+
 ## 复现
 
 ```bash
@@ -505,6 +623,15 @@ python3 compare_two.py c2x4_tp_final=M7 c2x4_tp_m14=M14c; python3 compare_two.py
 # EP 接入层对齐（第 7 节；EP 需要 PYTHONPATH 里有 /sgl-workspace/mori/python）
 python test_mega_routes.py; python check_mega_moe_gfx942.py --mode ep; python megatp_compile_sweep.py --moe ep
 python3 compare_two.py c2x4_ep=12-12 c2x4_ep_r2=12-13
+# MegaMoE TP M14c → M25（第 8 节；env_dsv41.sh 默认 M25 树）
+./validate_megatp.sh                                                       # 路由单测、两种构造的数值校验、EP、编译扫描
+SGLANG_GFX942_MEGA_TP_WARMUP=0 python megatp_compile_sweep.py [--w2h-only]   # 不预热、不补齐：哪些尺寸逐个特化
+python megatp_compile_sweep.py --bucket --graph [--w2h-only]                # 服务路径：预热之后不应再追踪（含 21 个 decode 图）
+T=/sgl-workspace/aiter-megatp-m25; W=/root/hybcmp; cp -r $W/jit /tmp/jit_m25   # 上游 basic 用例（DS 形状，GPU 0-3）
+(cd $T && HIP_VISIBLE_DEVICES=0,1,2,3 PYTHONPATH="$T:$W/pylib:/sgl-workspace/mori" AITER_JIT_DIR=/tmp/jit_m25 TMPDIR=$W/tmp \
+  MEGA_TP_REF_SRC=$W/wt/ptpc /opt/venv/bin/python -m pytest op_tests/multigpu_tests/test_mega_moe_tp_gfx942.py -m basic -k ds_ -q)
+python3 compare_two.py c2x4_tp_m14=M14c c2x4_tp_m25=M25; python3 compare_two.py c2x4_tp_m25=默认 c2x4_tp_m25w2h=w2h_only
+python3 summary_ratios.py --median c2x4_tp_m14 c2x4_tp_m25; python3 summary_ratios.py --median c2x4_tp_m25 c2x4_tp_m25w2h
 # 严格 token-split decode 的等效测量（第 3 节）
 ./profile_decode_pair.sh
 ```

@@ -1,10 +1,12 @@
 """Ranges of the per-case ratios of run_subset.sh tags against a baseline tag (the 结论 table of the report).
 
-Usage: python3 mytest/summary_ratios.py BASE_TAG TAG [TAG ...]      e.g. tp8_tuned c2x4_tp_m7ar c2x4_ep c2x4_base
+Usage: python3 mytest/summary_ratios.py [--median] BASE_TAG TAG [TAG ...]   e.g. tp8_tuned c2x4_tp_m7ar c2x4_ep c2x4_base
 Groups: mixed serving at concurrency 8 (matrix), mixed serving at concurrency 16-64 (conc), pure prefill, pure decode.
-Ratios are TAG / BASE (time: < 1 is faster; throughput: > 1 is higher), over the cases both tags have.
+Ratios are TAG / BASE (time: < 1 is faster; throughput: > 1 is higher), over the cases both tags have; --median also
+prints each group's median ratio (×median（×min–max，cases）).
 """
 
+import statistics
 import sys
 
 from compare_two import load, prefill_tps
@@ -22,8 +24,17 @@ def ratios(base, other, group, metric):
     return out
 
 
+MEDIAN = False
+
+
 def span(rs):
-    return f"×{min(rs):.2f}–{max(rs):.2f}（{len(rs)}）" if rs else "—"
+    if not rs:
+        return "—"
+    if MEDIAN:
+        return (
+            f"×{statistics.median(rs):.3f}（×{min(rs):.2f}–{max(rs):.2f}，{len(rs)}）"
+        )
+    return f"×{min(rs):.2f}–{max(rs):.2f}（{len(rs)}）"
 
 
 GROUPS = {
@@ -33,15 +44,27 @@ GROUPS = {
     "纯 decode": lambda c: c.startswith("mode=D"),
 }
 METRICS = {
-    "混合服务 c8": [("TTFT P90", "p90_ttft_ms"), ("TPOT", "mean_tpot_ms"), ("吞吐", "output_throughput")],
-    "高并发 c16–64": [("TTFT P90", "p90_ttft_ms"), ("TPOT", "mean_tpot_ms"), ("吞吐", "output_throughput")],
+    "混合服务 c8": [
+        ("TTFT P90", "p90_ttft_ms"),
+        ("TPOT", "mean_tpot_ms"),
+        ("吞吐", "output_throughput"),
+    ],
+    "高并发 c16–64": [
+        ("TTFT P90", "p90_ttft_ms"),
+        ("TPOT", "mean_tpot_ms"),
+        ("吞吐", "output_throughput"),
+    ],
     "纯 prefill": [("TTFT", "mean_ttft_ms"), ("吞吐", prefill_tps)],
     "纯 decode": [("TPOT", "mean_tpot_ms"), ("吞吐", "output_throughput")],
 }
 
 
 def main():
-    base_tag, tags = sys.argv[1], sys.argv[2:]
+    global MEDIAN
+    args = sys.argv[1:]
+    if args and args[0] == "--median":
+        MEDIAN, args = True, args[1:]
+    base_tag, tags = args[0], args[1:]
     base = load(base_tag)
     print("| 配置 | " + " | ".join(GROUPS) + " |")
     print("|---" * (len(GROUPS) + 1) + "|")

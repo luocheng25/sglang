@@ -75,7 +75,7 @@
 
 对照的两种 MoE，部署相同：
 - MegaMoE EP（`MegaMoEGfx942`）：EP4，每卡 96 个专家，shared expert 不切分；
-- base MoE：文档的 FlyDSL a16w4，TP4，AG / RS 在 kernel 外。
+- base MoE：文档的 MoE kernel，即 FlyDSL A16WMIX（`fused_moe_a16wmix`，文档称为 exact a16w4）。输入是 bf16，但在 gfx942 上两段 GEMM 默认都先把激活按 token 量化成 FP8，再与 MXFP4 权重相乘（服务日志：`stage1_a=fp8 stage2_a=fp8`）。文档 TP8 用的是同一个 kernel（TP8 形状由文档启动脚本的 `AITER_GFX942_DSV41_A16WMIX_TP8EP1=1` 打开，TP4 形状缺省打开）。TP4，prefill CP 时 AG / RS 在 kernel 外、传 bf16。
 
 decode 选按头切而不是严格的 token-split（owner 算全部 64 头），见[实现与优化记录](NOTES_optimizations_mi325x.md)第 3 节。
 
@@ -369,14 +369,16 @@ decode 选按头切而不是严格的 token-split（owner 算全部 64 头），
 剩下的差别属于各实现本身：
 - **decode**：MegaMoE TP 的 ar 模式在 kernel 内跨卡求和；base 是 TP4 MoE 加 all-reduce；EP 只能各卡处理自己那份行，再 all-gather。
 - **shared expert**：MegaMoE TP 切 1/4 融进 kernel；base 在另一个流上与 routed MoE 重叠；EP 不切分，在 EP kernel 之后串行计算（EP 的 small_M kernel 要占满整卡，不能并行）。
-- **计算和通信精度**：两种 MegaMoE 的激活是 FP8（a8w4），AG / RS 在 kernel 内；base 是文档的 a16w4（bf16 激活），AG / RS 是 kernel 外的 bf16。
+- **计算精度相同，差在通信和融合**：三者的 GEMM 都是 FP8 激活 × MXFP4 权重（base 的 A16WMIX 见第 1 节）。
+  - 两种 MegaMoE 的跨卡通信在 kernel 内、与计算重叠；MegaMoE TP 只把本卡的行量化一次，AG 传 FP8。
+  - base 在 prefill CP 时先把整个 extend 的 bf16 行 all-gather 到每卡，每卡对全部行路由、量化两次（routed 和 shared expert 各一次），算完再 bf16 reduce-scatter；两次集合通信都在 kernel 外，下一层要等它们完成。
 - **成熟度**：MegaMoE TP 针对这个形状迭代到了 M25；EP 是 12-12 的评估分支。
 
 结论：
 
 - **MegaMoE TP 对 base**：prefill 吞吐中位 ×1.51（×1.18–1.58），纯 decode TPOT 中位 ×0.85（×0.79–0.89），混合服务 output 吞吐中位 ×1.32，高并发 ×1.42。
 - **MegaMoE TP 对 EP**：prefill 吞吐中位 ×1.14（×1.05–1.16），纯 decode TPOT 中位 ×0.75（×0.68–0.81），混合服务 output 吞吐中位 ×1.32，高并发 ×1.18。
-  - EP 的 prefill 也明显快于 base 和基线：它与 MegaMoE TP 一样是 FP8 激活、在 kernel 内通信。
+  - EP 的 prefill 也明显快于 base 和基线：它与 MegaMoE TP 一样在 kernel 内通信（只把路由到的行发给专家所在的卡）。
   - EP 的 decode 在三者里最慢，比基线慢 7–23%：每卡要处理自己那份行再 all-gather，shared expert 不切分且在 kernel 之后串行；同日的 kernel 对比也显示，M_r ≤ 64 时 MegaMoE TP 更快。
 - **EP 接入层对齐的效果**（12-13 的 EP 对 12-12 的 EP）：纯 decode TPOT 中位 ×0.92（×0.91–0.93），prefill 吞吐 ×1.04（×1.02–1.17），混合服务 output 吞吐 ×1.08，高并发 ×1.04。也就是说，12-12 的 EP 数据因为接入层原因偏保守约 4–9%；对齐之后 EP 仍落后 MegaMoE TP，结论不变。
 
@@ -393,9 +395,9 @@ decode 选按头切而不是严格的 token-split（owner 算全部 64 头），
    - **decode**：TPOT ×0.98–1.05，每卡的注意力工作量（头 × 行）与 TP8 相同。
    - **混合服务**：两个实例各自排队，所以 TTFT 更低（c8 P90 ×0.49–0.99）但 TPOT 更高（×0.93–1.27），吞吐持平。
 3. **MegaMoE TP**（C + MegaMoE TP 对 C + base）：prefill 吞吐 ×1.18–1.58（中位 ×1.51），decode TPOT ×0.79–0.89（中位 ×0.85）。**方案 C 相对 TP8 + 调优的领先，大部分来自这一步。**
-   - prefill：MegaMoE TP 的激活是 FP8（a8w4，gfx942 上 FP8 MFMA 吞吐是 bf16 的两倍）；AG（FP8）和 RS（bf16）都在 kernel 内，与计算重叠。
+   - prefill：计算精度与 base 相同（都是 FP8 激活 × MXFP4 权重），差在通信和融合。MegaMoE TP 只把本卡的行量化一次，AG（FP8，字节数约为 base 的一半）和 RS 都在 kernel 内、与计算重叠，shared expert 也在同一个 kernel 里；base 的 bf16 AG / RS 在 kernel 外、与计算串行，每卡还要对全部行各做一次路由和两次量化（第 5 节）。各部分各占多少没有单独测。
    - decode：用 ar 模式在 kernel 内跨卡求和，省掉 MoE 后的 all-reduce；shared expert 也融进同一个 kernel。
-   - 旁证：MegaMoE EP 同样是 FP8 激活、在 kernel 内通信，它的 prefill 吞吐也比基线高 21–47%（第 5 节）。
+   - 旁证：MegaMoE EP 也在 kernel 内通信，它的 prefill 吞吐同样比基线高 21–47%（第 5 节）。
 4. **两个实例**：每个实例的 radix cache 独立、KV 池小（主配置 21.1M、`w2h_only` 36.2M，TP8 71M token），实际部署需要按前缀路由。
 5. **decode 的优势随并发变化**：c4–c8 ×0.83，c16 约 ×0.90，c32 ×0.86。
    - 总体上并发越高，TP8 越占便宜：它每卡读的按头切权重只有 C 的一半，一个批里的专家复用也更多。

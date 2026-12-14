@@ -3,15 +3,17 @@
 # eight GPUs). Per configuration: if another process holds GPU memory (the node is shared), wait until the GPUs have
 # been idle for 15 minutes; start the deployment in its own process group, wait until it answers, correctness (and
 # needle) on port 30000, run_subset.sh, then stop the whole group and wait for idle GPUs.
-#   tp     C + MegaMoE TP M25, default construction (MEGA_TP_W2H_ONLY=0; decode ar, stream H-split on) TAG c2x4_tp_m25
-#   tpw2h  C + MegaMoE TP M25, both instances w2h_only (MEGA_TP_W2H_ONLY=1, the launcher default)    TAG c2x4_tp_m25w2h
-#   tp8    TP8 + GEMM tuning (eval/launch_server_flash.sh, the tuned configs are in the branch)     TAG tp8_tuned_r2
-#   ep     C + MegaMoE EP                                                                          TAG c2x4_ep_r2
-#   base   C + base MoE                                                                            TAG c2x4_base_r2
+#   tpswa  C + MegaMoE TP M25, the launcher defaults: w2h_only, decoder SWA bounded replay        TAG c2x4_tp_m25swa
+#   tp     C + MegaMoE TP M25, default construction, no SWA replay (decode ar, stream H-split on)  TAG c2x4_tp_m25
+#   tpw2h  C + MegaMoE TP M25, both instances w2h_only, no SWA replay                            TAG c2x4_tp_m25w2h
+#   tp8    TP8 + GEMM tuning (eval/launch_server_flash.sh, the tuned configs are in the branch;  TAG tp8_tuned_r2
+#          sglang turns the SWA replay on by itself there)
+#   ep     C + MegaMoE EP, no SWA replay                                                          TAG c2x4_ep_r2
+#   base   C + base MoE, no SWA replay                                                            TAG c2x4_base_r2
 # (c2x4_tp_m14 / c2x4_tp_m14sh: this script at commit 6450e3a959, MegaMoE TP M14c.)
 # tp8 / ep / base then measure rerun_firstwave.sh's cases into <TAG>_rerun_* without merging (MERGE=0): their FlyDSL
 # MoE kernels have no load-time warm-up, so a first-wave compile stall there can be told apart.
-# Usage: [ONLY="tp tpw2h tp8 ep base"] mytest/rerun_all.sh        Logs: mytest/logs/rerun_<TAG>_*.log
+# Usage: [ONLY="tpswa tp tpw2h tp8 ep base"] mytest/rerun_all.sh        Logs: mytest/logs/rerun_<TAG>_*.log
 # Resuming a configuration cut short: ONLY_PARTS (run_subset.sh's parts to run, appended to the subset log) and CHECKS=0
 # (no correctness / needle), e.g. ONLY=tpw2h ONLY_PARTS="prefill decode" CHECKS=0 mytest/rerun_all.sh
 set -u
@@ -66,6 +68,7 @@ stop() {
 run() {  # <key>
   local moe="" needle=0 rerun=0 parts="matrix conc prefill decode" wp="30001 30002"
   case $1 in
+    tpswa) TAG=c2x4_tp_m25swa moe=tp needle=1 ;;
     tp) TAG=c2x4_tp_m25 moe=tp needle=1 ;;
     tpw2h) TAG=c2x4_tp_m25w2h moe=tp needle=1 ;;
     tp8) TAG=tp8_tuned_r2 rerun=1 wp="" ;;
@@ -80,9 +83,10 @@ run() {  # <key>
   log "==== $1 -> $TAG"
   case $1 in
     tp8) start bash -c "cd '$E' && MODEL='$MODEL' exec ./launch_server_flash.sh" ;;
-    tp) start env MOE=tp MEGA_TP_W2H_ONLY=0 "$HERE/launch_2x4_c.sh" ;;
-    tpw2h) start env MOE=tp MEGA_TP_W2H_ONLY=1 "$HERE/launch_2x4_c.sh" ;;
-    *) start env MOE="$moe" "$HERE/launch_2x4_c.sh" ;;
+    tpswa) start env MOE=tp MEGA_TP_W2H_ONLY=1 SWA_REPLAY=1 "$HERE/launch_2x4_c.sh" ;;
+    tp) start env MOE=tp MEGA_TP_W2H_ONLY=0 SWA_REPLAY=0 "$HERE/launch_2x4_c.sh" ;;
+    tpw2h) start env MOE=tp MEGA_TP_W2H_ONLY=1 SWA_REPLAY=0 "$HERE/launch_2x4_c.sh" ;;
+    *) start env MOE="$moe" SWA_REPLAY=0 "$HERE/launch_2x4_c.sh" ;;
   esac || { stop; return 1; }
   if [ "${CHECKS:-1}" = 1 ]; then
     (cd "$E" && URL=$URL TOKENIZER_MODEL=$MODEL python3 -I correctness_check.py "$TAG") \
@@ -111,5 +115,5 @@ run() {  # <key>
   log "$TAG stopped"
 }
 
-for k in ${ONLY:-tp tpw2h tp8 ep base}; do run "$k"; done
+for k in ${ONLY:-tpswa tp tpw2h tp8 ep base}; do run "$k"; done
 log "all done"

@@ -16,6 +16,8 @@
 #   MOE (tp) | ep | base   DEVS (0,1,2,3)   PORT (30001)   NUMA (0)   HOST (127.0.0.1)
 #   MEMFRAC (0.80)   MAXRUN (136)   CHUNKED_PREFILL_SIZE (16384)   MAX_PREFILL_TOKENS (16384)
 #   CP (1) | 0             0: plain TP4 attention (no prefill CP), the MoE unchanged
+#   SWA_REPLAY (1) | 0     with CP: --enable-decoder-swa-bounded-replay (the late layers of an extend run only each
+#                          request's last 128 tokens; sglang's default for the guide's TP8, off under CP without it)
 #   DECODE_ATTN_TP (1) | 0 1: decode attention head-split over the CP group (--enable-cp-decode-attn-tp); 0: every
 #                          rank runs the whole decode batch on all 64 heads (attention weights replicated)
 #   RADIX (on) | off   GRAPH (decode_only) | off   OVERLAP (1) | 0
@@ -114,6 +116,9 @@ if [[ "$CP" == 1 ]]; then
   export SGLANG_DSV41_HIP_PREFILL_CP=1
   CP_ARGS=(--enable-prefill-cp --attn-cp-size 4 --cp-strategy interleave)
   [[ "${DECODE_ATTN_TP:-1}" == 1 ]] && CP_ARGS+=(--enable-cp-decode-attn-tp)
+  # Decoder SWA bounded replay (late layers over each request's last 128 tokens of an extend): sglang turns it on by
+  # itself only without CP (the guide's TP8 runs with it); under CP it needs the flag (CP tail gate, on by default).
+  [[ "${SWA_REPLAY:-1}" == 1 ]] && CP_ARGS+=(--enable-decoder-swa-bounded-replay)
 else
   unset SGLANG_DSV41_HIP_PREFILL_CP
 fi

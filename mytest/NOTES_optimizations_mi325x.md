@@ -11,7 +11,7 @@
 | `kernels/ops/gemm/fp8_kernel.py` | HIP 上按调优配置使用已有的 split-K / swap-AB 块量化 FP8 kernel |
 | `kernels/ops/attention/dsv4/triton_sparse_decode/triton_mla_kernels_decode_fused.py` | `SGLANG_GFX942_HIP_SPARSE_DECODE_HEAD_GROUPS=1`（默认关闭）：CUDA graph 中 > 16 头的 decode 走 HIP head-group kernel（第 3 节） |
 | `kernels/ops/gemm/configs/*AMD_Instinct_MI325X*block_shape=[32, 32].json`（15 个） | MI325X 上 V4.1 32×32 块量化线性层的调优配置（第 2 节） |
-| `mytest/` | 启动脚本（`launch_server_c.sh`、`launch_2x4_c.sh`）、MegaMoE 独立校验（`check_mega_moe_gfx942.py`，含 `tp-ar`）、GEMM 调优、压测子集（`run_subset.sh`）、对比表（`compare_results.py`、`compare_two.py`、`summary_ratios.py`、`export_results_csv.py`）、MegaMoE TP 两版 kernel A/B（`bench_megatp_versions.sh`）、单实例纯 decode A/B（`probe_decode_single.sh`）、预热后补测（`rerun_firstwave.sh`）、调度器停顿抓栈（`stall_watch.py`）、MegaMoE 编译扫描（`megatp_compile_sweep.py`）、decode kernel 剖析（`profile_decode_cmp.sh`）、逐请求 TTFT（`ttft_details.sh`、`ttft_waves.py`）、路由 kernel 单测（`test_mega_routes.py`）、全部配置顺序重测（`rerun_all.sh`）、MegaMoE 接入的一键校验（`validate_megatp.sh`）；评测文档脚本的副本（支持多实例逐个 flush / 预热） |
+| `mytest/` | 启动脚本（`launch_server_c.sh`、`launch_2x4_c.sh`；12-14 起 CP 下缺省打开 SWA bounded replay，第 9 节）、MegaMoE 独立校验（`check_mega_moe_gfx942.py`，含 `tp-ar`）、GEMM 调优、压测子集（`run_subset.sh`）、对比表（`compare_results.py`、`compare_two.py`、`summary_ratios.py`、`export_results_csv.py`）、MegaMoE TP 两版 kernel A/B（`bench_megatp_versions.sh`）、单实例纯 decode A/B（`probe_decode_single.sh`）、预热后补测（`rerun_firstwave.sh`）、调度器停顿抓栈（`stall_watch.py`）、MegaMoE 编译扫描（`megatp_compile_sweep.py`）、decode kernel 剖析（`profile_decode_cmp.sh`）、逐请求 TTFT（`ttft_details.sh`、`ttft_waves.py`）、路由 kernel 单测（`test_mega_routes.py`）、全部配置顺序重测（`rerun_all.sh`）、MegaMoE 接入的一键校验（`validate_megatp.sh`）、TP8 开 / 关 replay 的纯 prefill 补测（`probe_tp8_replay.sh`）；评测文档脚本的副本（支持多实例逐个 flush / 预热） |
 
 ## 2. 块量化 FP8 GEMM 调优
 
@@ -591,7 +591,58 @@ M25 主配置比 M14c 关闭时还少 2.4 GB：M24 分块转换减少了碎片�
 - **与上游实测的代价对照**：上游测得 ar bs 1 慢 1.5–4%，ag_rs 每卡 1–64 行慢 3–11%。本子集 decode 每实例 bs ≥ 2，没有 bs 1；每卡 ≤ 64 行的短 extend 只出现在纯 decode 每条请求开头（256 token，每卡 64 行），只影响 TTFT，不计入 TPOT。
 - **正确性**：17.27/1k，severe 0，needle 9/9。
 
-**结论**：本子集上 `w2h_only` 的 KV 池多 72%，性能与默认构造持平，所以 `launch_server_c.sh` 缺省改为 `w2h_only`（`MEGA_TP_W2H_ONLY=0` 用默认构造）。性能报告的表格仍是默认构造的测量（`c2x4_tp_m25`），两者各组中位数相差 ≤ 0.3%。
+**结论**：本子集上 `w2h_only` 的 KV 池多 72%，性能与默认构造持平，所以 `launch_server_c.sh` 缺省改为 `w2h_only`（`MEGA_TP_W2H_ONLY=0` 用默认构造）。之后又在 `w2h_only` 上打开了 SWA bounded replay（第 9 节），性能报告的表格改为这个主配置（`c2x4_tp_m25swa`）。
+
+## 9. SWA bounded replay
+
+**机制**：这是 SGLang 已有的 prefill 优化（`--enable-decoder-swa-bounded-replay`，SGLang 提交 `3603824541` 起在支持的配置上缺省打开，文档的 `3a2925feeb` 已包含），sglang 代码没有改动。
+- V4.1-Flash 共 40 层，KV 源层是 2 / 8 / 14 / 20；之后的层不自己压缩 KV。SWA 窗口 128。
+- 一次 extend 里，0–19 层照常算全部新 token。第 20 层是最后一个 KV 源层（也是 index / candidate 源层），它先为全部行写入压缩 KV，然后与 21–39 层一样只算每条请求最后 128 个新 token。decode 需要的 KV（源层的压缩 KV、后面各层的 SWA 窗口）都齐全。
+- 与完整 prefill 数值上不等价（选项说明）。要 prompt logprob 的请求照常算全部行；需要与完整 prefill 一致时用 `--no-enable-decoder-swa-bounded-replay`。
+- 不影响 decode 步。
+
+**之前为什么没开**：`arg_groups/deepseek_v4_hook.py` 只在不开 CP 时自动打开，CP（`--enable-prefill-cp` 或 `attn_cp_size != 1`）下自动解析为关。
+- 文档和本次的 TP8 一直开着，服务日志为 `decoder SWA bounded replay resolved to True`；C 之前的所有测量都是 `False`。
+- HIP CP 下显式打开时，要求 tail gate `SGLANG_DSV41_HIP_PREFILL_CP_TAIL`（缺省开）：尾部 token 保持 CP 布局，各卡只算自己那份。日志为 `prefill CP on HIP: decoder SWA bounded replay=True (tail gate True, cp decode attn TP True)`。
+
+**脚本改动**：
+- `launch_server_c.sh`：新增 `SWA_REPLAY`（缺省 1），CP 下加 `--enable-decoder-swa-bounded-replay`；
+- `rerun_all.sh`：新增 `tpswa`（`c2x4_tp_m25swa`，即启动脚本缺省）；其余配置固定 `SWA_REPLAY=0`，与之前的数据可比；
+- `probe_tp8_replay.sh`（新）：TP8 + 调优开 / 关 replay 的纯 prefill 补测。
+
+**正确性**（`w2h_only` + replay）：mismatch 19.16/1k，severe 0，needle 9/9。
+- 检查的复核用 prompt logprob，会算全部行，所以 mismatch 包含 replay 与完整 prefill 的差别。
+- 比同一构造不开 replay（17.27）高，但仍在文档 TP8 十次的范围（17.74–20.75）内；只测了一次。
+- 显存、KV 池（36.24M）和加载时预热（313 个尺寸，38 s）与不开时相同。
+
+**端到端**（12-14，`c2x4_tp_m25w2h` → `c2x4_tp_m25swa`，只差 replay），各组比值的中位数（范围）：
+
+| 场景 | TTFT | TPOT | 吞吐 |
+|---|---|---|---|
+| 混合服务 c8 | P90 ×0.610（×0.59–0.98） | ×0.929（×0.81–0.99） | output ×1.140（×1.02–1.39） |
+| 高并发 | P90 ×0.598（×0.40–0.93） | ×0.810（×0.60–0.93） | output ×1.354（×1.22–1.48） |
+| 纯 prefill | mean ×0.655（×0.59–0.94） | — | ×1.569（×1.06–1.69） |
+| 纯 decode | — | ×0.997（×0.99–1.02） | output ×1.003（×1.00–1.17） |
+
+- **纯 prefill**：cache 0 ×1.64–1.69，几乎与 ISL 无关。命中 85–90% 时，每条请求的新 token 越多、并发越高，提升越接近 cache 0：
+  - 20K（每条约 2K 新 token）c4 / c8 / c16 / c32：×1.06 / ×1.19 / ×1.28 / ×1.43；
+  - 32K 命中 90% c4 / c16：×1.13 / ×1.38；64K 命中 85% c4–c32：×1.38–1.62；
+  - 推测原因：小 extend 时后 20 层的时间主要是读权重等固定开销，少算 token 省得不多。没有单独剖析。
+- **混合服务 / 高并发**：cache 0 / 60% 的 TTFT P90 ×0.59–0.62。TPOT 也降，因为插在 decode 步之间的 prefill 变短了，上下文越长越明显（128K c8 ×0.81，128K c16 ×0.74，64K c64 ×0.60）。命中 90% 时提升小（32K：TTFT P90 ×0.98，TPOT ×0.99）。
+- **纯 decode**：TPOT 在 ±1.6% 以内。20K/350 c4 的 output 吞吐 ×1.17，是因为不开 replay 那次有一条请求晚到约 2 s（第 8 节），不是 replay 的效果。
+
+**TP8 + 调优开 / 关 replay**（`probe_tp8_replay.sh`，12-14，同一天先后两次部署，各先跑一组预热）：
+
+| 纯 prefill 32K，cache 0 | 开 replay（缺省） | 关 replay | 比值 |
+|---|---|---|---|
+| c4：prefill tok/s，TTFT mean (s) | 44806，2.80 | 23810，5.24 | ×1.88，×0.53 |
+| c16：prefill tok/s，TTFT mean (s) | 44747，10.36 | 23681，19.53 | ×1.89，×0.53 |
+
+- 开 replay 的结果与 12-13 的 `tp8_tuned_r2`（44585 / 44604）相差 ≤ 0.5%。
+- C 的同一组用例：×1.640（c4）/ ×1.641（c16），比 TP8 小。
+- 两种部署都不开 replay 时，C + MegaMoE TP 是 TP8 + 调优的 ×2.97（c16）；都开时是 ×2.58（对同日的 44747）/ ×2.59（对 12-13 的 44604）。收益拆分见[性能报告](REPORT_scheme_c_mi325x.md)第 6 节。
+
+**结论**：replay 只改变 prefill，C 上 prefill 吞吐中位 ×1.57，正确性在文档范围内。所以 `launch_server_c.sh` 在 CP 下缺省打开（`SWA_REPLAY=0` 关闭），性能报告的表格改为这个配置。
 
 ## 复现
 
@@ -632,6 +683,10 @@ T=/sgl-workspace/aiter-megatp-m25; W=/root/hybcmp; cp -r $W/jit /tmp/jit_m25   #
   MEGA_TP_REF_SRC=$W/wt/ptpc /opt/venv/bin/python -m pytest op_tests/multigpu_tests/test_mega_moe_tp_gfx942.py -m basic -k ds_ -q)
 python3 compare_two.py c2x4_tp_m14=M14c c2x4_tp_m25=M25; python3 compare_two.py c2x4_tp_m25=默认 c2x4_tp_m25w2h=w2h_only
 python3 summary_ratios.py --median c2x4_tp_m14 c2x4_tp_m25; python3 summary_ratios.py --median c2x4_tp_m25 c2x4_tp_m25w2h
+# SWA bounded replay（第 9 节；8 卡空闲）
+ONLY=tpswa ./rerun_all.sh                                                   # 主配置 c2x4_tp_m25swa
+./probe_tp8_replay.sh tp8_tuned_swaon_probe; ./probe_tp8_replay.sh tp8_tuned_swaoff_probe --no-enable-decoder-swa-bounded-replay
+python3 compare_two.py c2x4_tp_m25w2h="不开 replay" c2x4_tp_m25swa="开 replay"; python3 summary_ratios.py --median c2x4_tp_m25w2h c2x4_tp_m25swa
 # 严格 token-split decode 的等效测量（第 3 节）
 ./profile_decode_pair.sh
 ```

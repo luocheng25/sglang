@@ -23,8 +23,9 @@
 #   MEGA_TP_DECODE_AR (1) | 0  MOE=tp: decode's replicated rows on the comm_mode "ar" layer instead of ag_rs + AG
 #   MEGA_TP_STREAM_HSPLIT (1) | 0  MOE=tp: the stream-tier H-split of M_r 256-864 (aiter M16; no memory of its own
 #                          from M17: it reads the prefill H-split's w2h)
-#   MEGA_TP_W2H_ONLY (0) | 1  MOE=tp: both layer instances w2h_only (aiter M20-M24): ~0.6 GB less per layer per rank
-#                          (more KV pool), some tiers 1-11% slower
+#   MEGA_TP_W2H_ONLY (1) | 0  MOE=tp: both layer instances w2h_only (aiter M20-M24): ~0.6 GB less per layer per rank,
+#                          per-instance KV pool 21.1M -> 36.2M tokens; end to end on par with the default construction
+#                          (0; group medians within 0.3%, REPORT_scheme_c_mi325x.md section 4)
 #   SGLANG_LAUNCHER_DRY_RUN=1 prints the command and environment without starting the server.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -93,8 +94,9 @@ if [[ "$MOE" != base ]]; then
   # tp: the stream-tier H-split (TUNE's dp_stream_hsplit, M_r 256-864) on: from aiter M17 it reads the prefill
   # H-split's w2h (before, its own w2 copy cost ~25 GB per rank of KV pool); MEGA_TP_STREAM_HSPLIT=0: off
   export SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT="${MEGA_TP_STREAM_HSPLIT:-1}"
-  # tp: MEGA_TP_W2H_ONLY=1 builds both instances w2h_only (no TP-layout w2: ~24 GB more KV pool per rank)
-  export SGLANG_GFX942_MEGA_TP_W2H_ONLY="${MEGA_TP_W2H_ONLY:-0}"
+  # tp: both instances w2h_only by default (no TP-layout w2: ~23 GB more KV pool per rank, same speed);
+  # MEGA_TP_W2H_ONLY=0: the default construction
+  export SGLANG_GFX942_MEGA_TP_W2H_ONLY="${MEGA_TP_W2H_ONLY:-1}"
   export SGLANG_GFX942_MEGA_MOE_MAX_LOCAL_TOKENS="$MEGA_LOCAL_TOKENS"
   export MORI_SHMEM_HEAP_SIZE="${MORI_SHMEM_HEAP_SIZE:-16G}"
   MOE_ARGS=(--moe-a2a-backend megamoe)

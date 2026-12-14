@@ -11,7 +11,8 @@
 **方案 C**：一台 8×MI325X 拆成两个 4 卡实例，前面一个 router。
 - prefill 按 token 切（CP4，每卡算自己那 1/4 token 的全部 64 个头）；
 - decode 按头切；
-- MoE 用 MegaMoE TP（aiter `luocheng/mega-tp-v41-tp4` M25 `30f5a30c5`，默认构造，stream H 切打开；prefill 走 ag_rs，decode 走 ar），加上本分支的修复（提交 `c36bba7088` 起）。
+- MoE 用 MegaMoE TP（aiter `luocheng/mega-tp-v41-tp4` M25 `30f5a30c5`，stream H 切打开；prefill 走 ag_rs，decode 走 ar），加上本分支的修复（提交 `c36bba7088` 起）。
+- 启动脚本 12-14 起缺省用 `w2h_only` 构造（每实例 KV 池 36.2M token，性能与默认构造相同）。本报告的表格是默认构造的测量（`c2x4_tp_m25`），`w2h_only` 的数据见第 4 节。
 
 **基线**：TP8 + GEMM 调优，即文档的 TP8 部署加上与 C 相同的 GEMM 调优。表里也列出文档原始的 TP8 数字。
 
@@ -57,7 +58,7 @@
 4. **MegaMoE TP 升级到 M25**（第 4 节）：
    - 相对 M14c，decode TPOT 中位 ×0.98，每实例 16 条（c32）×0.91；混合服务 TPOT ×0.98；prefill 持平，只有场景 3 c4 慢约 5%（M14c 打开 stream H 切时也是这一例变慢）。
    - stream H 切从 M17 起不再多占显存，主配置改为打开；每实例 KV 池从 19.5M 增到 21.1M token。
-5. **`w2h_only` 构造**（只存一份 w2）：每实例 KV 池 36.2M token（默认构造 21.1M，+72%），性能与默认构造持平（各组中位数差 ≤ 0.3%），正确性相同。需要更大 KV 池时建议用它（第 4 节）。
+5. **`w2h_only` 构造**（只存一份 w2）：每实例 KV 池 36.2M token（默认构造 21.1M，+72%），性能与默认构造持平（各组中位数差 ≤ 0.3%），正确性相同，所以 12-14 起是启动脚本的缺省（第 4 节）。
 6. **三种 MoE 的对比是公平的**：EP 的接入层补上了与 TP 相同的路由融合和加载时预热。MegaMoE TP（12-14）比 EP / base（12-13）晚一天测，但机器状态没有漂移：TP8 + 调优在 12-12 与 12-13 的各组中位数差 ≤ 0.1%，M25 中 kernel 没变的路径（cache 0 的 prefill、decode 每实例 bs 8）对 12-13 的 M14c 也都在 ±0.5% 以内。剩下的差别属于各实现本身：EP 的 decode 只能切行再 all-gather，shared expert 不切分、也不能并行，kernel 成熟度不同（第 5 节）。
 7. **正确性与文档一致**：mismatch 17.68/1k，severe 0，needle 9/9（文档 TP8：19.16/1k，severe 0–2）。
 
@@ -69,7 +70,7 @@
 |---|---|---|
 | prefill | **按 token 切（CP4，interleave）**：每卡处理 1/4 新 token，算这些 token 的全部 64 个头；KV 汇集到 4 卡，每卡都有完整 KV | 无 attention all-reduce，只有 KV all-gather；MoE 为 AG(输入) + RS(输出) |
 | decode | **按头切**（`--enable-cp-decode-attn-tp`）：4 卡都持有整个 decode 批，每卡算 16 个头（`wq_b`、`wo_a`、`wo_b` 切 1/4） | o_proj 后 all-reduce；MoE 用 MegaMoE TP 的 ar 模式：4 卡传入相同的全部行，kernel 内完成跨卡求和，不再切行和 all-gather（[实现与优化记录](NOTES_optimizations_mi325x.md)第 5 节） |
-| MoE | MegaMoE TP M25（`MegaMoeTPGfx942`）：每卡全部 384 个专家的 I/4，shared expert 切 1/4 放进同一 kernel；prefill 用 ag_rs 模式，decode 用 ar 模式（ar 实例用 `weights_from` 直接读 ag_rs 实例的权重）；stream H 切打开（M17 起不再多占显存，[实现与优化记录](NOTES_optimizations_mi325x.md)第 8 节） | ag_rs：kernel 内部 AG(FP8 输入) + RS(bf16 输出)；ar：kernel 内部跨卡求和 |
+| MoE | MegaMoE TP M25（`MegaMoeTPGfx942`）：每卡全部 384 个专家的 I/4，shared expert 切 1/4 放进同一 kernel；prefill 用 ag_rs 模式，decode 用 ar 模式（ar 实例用 `weights_from` 直接读 ag_rs 实例的权重）；stream H 切打开（M17 起不再多占显存）；启动脚本缺省两个实例都按 `w2h_only` 建，只存 H 切布局的 w2（`MEGA_TP_W2H_ONLY=0` 用默认构造，[实现与优化记录](NOTES_optimizations_mi325x.md)第 8 节） | ag_rs：kernel 内部 AG(FP8 输入) + RS(bf16 输出)；ar：kernel 内部跨卡求和 |
 | KV | 实例内 4 卡复制 | |
 
 对照的两种 MoE，部署相同：
@@ -102,7 +103,7 @@ decode 选按头切而不是严格的 token-split（owner 算全部 64 头），
 | 文档 TP8 | 19.16（17.74–20.75，10 次） | 0–2 / 次 | 9 / 9 | 71M |
 | TP8 + GEMM 调优 | 16.89 | 0 | — | 71.15M |
 | **C + MegaMoE TP（M25，主配置）** | **17.68** | **0** | **9 / 9** | **21.12M（×2 实例）** |
-| C + MegaMoE TP（M25，`w2h_only`） | 17.27 | 0 | 9 / 9 | 36.24M（×2 实例） |
+| C + MegaMoE TP（M25，`w2h_only`，启动脚本缺省） | 17.27 | 0 | 9 / 9 | 36.24M（×2 实例） |
 | C + MegaMoE TP（M14c，12-13） | 19.30 | 0 | 9 / 9 | 19.53M（×2 实例） |
 | C + MegaMoE TP（M14c，开启 stream H 切） | 17.35；同一部署补测 4 次 17.60–18.78 | 1；补测 0 | 9 / 9 | 4.18M（×2 实例） |
 | C + MegaMoE EP | 17.77 | 0 | 9 / 9 | 29.74M（×2 实例） |
@@ -316,7 +317,7 @@ decode 选按头切而不是严格的 token-split（owner 算全部 64 头），
 | M14c，stream H 切关闭（12-13） | ×0.62–0.72 | ×0.68–0.84 | ×1.31–1.65 | ×0.83–0.95 | 8.67 | 70323 | 7.39 / 11.50 |
 | M14c，开启 stream H 切（12-13，未测 decode） | ×0.62–0.72 | ×0.68–0.84 | ×1.32–1.64 | — | 8.66 | 69900 | — |
 | **M25，默认构造，stream H 切打开（主配置，12-14）** | **×0.62–0.72** | **×0.67–0.82** | **×1.33–1.65** | **×0.83–0.90** | **8.51** | **70222** | **7.29 / 10.44** |
-| M25，`w2h_only`（12-14） | ×0.62–0.72 | ×0.67–0.83 | ×1.25–1.65 | ×0.82–0.90 | 8.53 | 70275 | 7.34 / 10.45 |
+| M25，`w2h_only`（12-14，启动脚本缺省） | ×0.62–0.72 | ×0.67–0.83 | ×1.25–1.65 | ×0.82–0.90 | 8.53 | 70275 | 7.34 / 10.45 |
 | TP8 + GEMM 调优（基线，12-12 / 12-13） | ×1 | ×1 | ×1 | ×1 | 11.12 / 11.12 | 44604 / 44604 | 8.73 / 12.13；8.74 / 12.06 |
 
 - **M6 → M7**：MegaMoE TP 的 prefill 档 kernel 快 4–11%，prefill 吞吐 +1.4%（cache 0 +2.5%），decode 不变（[实现与优化记录](NOTES_optimizations_mi325x.md)第 4 节）。
@@ -342,7 +343,7 @@ decode 选按头切而不是严格的 token-split（owner 算全部 64 头），
   - 高并发：output 吞吐 ×1.001；32K c64 的 TTFT P90 与 TPOT 又一次此消彼长（26.45 → 18.35 s、29.13 → 33.72 ms，吞吐不变），M7 → M14c 时也见过反方向的这种变化；
   - 纯 prefill：吞吐 ×0.998（×0.947–1.019），只有场景 3 c4 慢 5%（见上）；
   - 每实例 KV 池 19.53M → 21.12M（+8%）：权重分块转换减少了碎片，ar 实例借权重时也不再先转换一份。
-- **`w2h_only`**（M20–M24，构造选项）：两个实例都只存 H 切布局的 w2（w2h），ar 实例直接读 ag_rs 实例的权重：
+- **`w2h_only`**（M20–M24，构造选项；12-14 起是启动脚本的缺省）：两个实例都只存 H 切布局的 w2（w2h），ar 实例直接读 ag_rs 实例的权重：
   - 每卡少 23.0 GB，每实例 KV 池 21.12M → 36.24M（+72%）；
   - 对默认构造，各组中位数差 ≤ 0.3%：混合服务 TPOT ×1.003、吞吐 ×0.998，高并发吞吐 ×1.000，纯 prefill 吞吐 ×0.999，纯 decode TPOT ×1.001；
   - 单例偏差：
@@ -402,7 +403,7 @@ decode 选按头切而不是严格的 token-split（owner 算全部 64 头），
 
 ## 7. 已知限制
 
-- 每实例的 KV 容量和 radix cache 分成两份，实际部署需要按前缀路由。每实例 KV 池：MegaMoE TP 21.1M token（`w2h_only` 36.2M），EP 29.7M，base 26.0M。
+- 每实例的 KV 容量和 radix cache 分成两份，实际部署需要按前缀路由。每实例 KV 池：MegaMoE TP 36.2M token（启动脚本缺省的 `w2h_only`；默认构造 21.1M），EP 29.7M，base 26.0M。
 - prefill 场景 3 c4（每卡 512–2048 行的小 extend）在打开 stream H 切后慢约 5%：M14c 的开关对比、M25 对 M14c 都是如此，与 kernel 单测（快 3–5%）相反，原因未查清（第 4 节）。
 - 启动时间变长：MegaMoE TP 的加载时预热约 38 s，EP 约 31 s（[问题调查与修复](NOTES_investigations_mi325x.md)第 1 节）。
 - 首批请求的 SWA 前缀命中不全（[问题调查与修复](NOTES_investigations_mi325x.md)第 2 节）：flush 后，或新前缀第一次被多条请求同时使用时，前几条请求会退回到上一个 16K chunk 边界重算。两种部署都有这个问题；C 有两个独立的 radix cache，各遇到一次。
@@ -415,11 +416,11 @@ cd mytest
 ./validate_megatp.sh
 # MegaMoE TP M25 两种构造重测（12-14 的数据）。全部配置：./rerun_all.sh（tp → tpw2h → tp8 → ep → base），每个配置等 8 卡空闲 15 分钟后开始
 ONLY="tp tpw2h" ./rerun_all.sh
-# 单独启动方案 C 2x4（MOE=tp | ep | base），router 在 30000。MOE=tp 默认 MegaMoE TP M25 + decode ar + stream H 切打开：
-#   MEGA_TP_W2H_ONLY=1 两个实例都按 w2h_only 建；MEGA_TP_STREAM_HSPLIT=0 关闭 stream H 切；MEGA_TP_DECODE_AR=0 关闭 ar；
+# 单独启动方案 C 2x4（MOE=tp | ep | base），router 在 30000。MOE=tp 缺省为 MegaMoE TP M25 + decode ar + stream H 切打开 + w2h_only：
+#   MEGA_TP_W2H_ONLY=0 用默认构造（第 3 节表格的 c2x4_tp_m25）；MEGA_TP_STREAM_HSPLIT=0 关闭 stream H 切；MEGA_TP_DECODE_AR=0 关闭 ar；
 #   SGLANG_GFX942_MEGA_TP_WARMUP=0 / SGLANG_GFX942_MEGA_EP_WARMUP=0 关闭加载时预热；
 #   SGLANG_MEGA_TP_AITER_SRC=/sgl-workspace/aiter-megatp-m14 换回 M14c（12-13 的 c2x4_tp_m14* 用提交 6450e3a959 的 rerun_all.sh 测得）
-MOE=tp ./launch_2x4_c.sh &
+MOE=tp MEGA_TP_W2H_ONLY=0 ./launch_2x4_c.sh &     # 不加 MEGA_TP_W2H_ONLY=0 即缺省的 w2h_only（c2x4_tp_m25w2h）
 TAG=c2x4_tp_m25 PORT=30000 WORKER_PORTS="30001 30002" ./run_subset.sh
 # TP8 + GEMM 调优（文档的启动脚本，调优配置已在分支里）
 (cd eval && . ../env_dsv41.sh && MODEL=$MODEL ./launch_server_flash.sh) &

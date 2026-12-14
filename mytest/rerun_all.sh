@@ -3,8 +3,8 @@
 # eight GPUs). Per configuration: if another process holds GPU memory (the node is shared), wait until the GPUs have
 # been idle for 15 minutes; start the deployment in its own process group, wait until it answers, correctness (and
 # needle) on port 30000, run_subset.sh, then stop the whole group and wait for idle GPUs.
-#   tp     C + MegaMoE TP M25 (launch_server_c.sh defaults: decode ar, stream-tier H-split on)     TAG c2x4_tp_m25
-#   tpw2h  C + MegaMoE TP M25, both instances w2h_only (MEGA_TP_W2H_ONLY=1)                        TAG c2x4_tp_m25w2h
+#   tp     C + MegaMoE TP M25, default construction (MEGA_TP_W2H_ONLY=0; decode ar, stream H-split on) TAG c2x4_tp_m25
+#   tpw2h  C + MegaMoE TP M25, both instances w2h_only (MEGA_TP_W2H_ONLY=1, the launcher default)    TAG c2x4_tp_m25w2h
 #   tp8    TP8 + GEMM tuning (eval/launch_server_flash.sh, the tuned configs are in the branch)     TAG tp8_tuned_r2
 #   ep     C + MegaMoE EP                                                                          TAG c2x4_ep_r2
 #   base   C + base MoE                                                                            TAG c2x4_base_r2
@@ -68,6 +68,7 @@ run() {  # <key>
   log "==== $1 -> $TAG"
   case $1 in
     tp8) start bash -c "cd '$E' && MODEL='$MODEL' exec ./launch_server_flash.sh" ;;
+    tp) start env MOE=tp MEGA_TP_W2H_ONLY=0 "$HERE/launch_2x4_c.sh" ;;
     tpw2h) start env MOE=tp MEGA_TP_W2H_ONLY=1 "$HERE/launch_2x4_c.sh" ;;
     *) start env MOE="$moe" "$HERE/launch_2x4_c.sh" ;;
   esac || { stop; return 1; }

@@ -7,7 +7,7 @@
 | 文件 | 内容 |
 |---|---|
 | `python/sglang/srt/layers/moe/mega_moe_gfx942.py`（新） | gfx942 MegaMoE 接入：从两棵 aiter 树（`$SGLANG_MEGA_TP_AITER_SRC`、`$SGLANG_MEGA_EP_AITER_SRC`）并排加载 kernel；TP/EP 权重转换（含 shared expert 切片）；CP 下直接用本卡的行；decode（行复制）时 TP 走 ar 实例（`SGLANG_GFX942_MEGA_TP_DECODE_AR=1`，借用 ag_rs 实例的权重，第 5 节），否则按行切分再 all-gather。[问题调查与修复](NOTES_investigations_mi325x.md)中的修复：加载时预热所有档（`SGLANG_GFX942_MEGA_TP_WARMUP`）、每卡 ≥ 1024 行的批补齐到 256 的倍数、TP 路由改为 split-K router + 一个 Triton kernel（`_routes_kernel`）。12-13：stream H 切开关（`SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT`，开启时这一档补齐到 64 行的倍数，第 6 节）；EP 改用与 TP 相同的路由和加载时预热（`SGLANG_GFX942_MEGA_EP_WARMUP`，第 7 节）。12-14（M25，第 8 节）：ar 实例用上游的 `weights_from` 读 ag_rs 实例的权重；加载时预热改用层的 `prepare()`（含 CUDA graph 捕获里改走 stream 档的 decode 批）；分桶按建层方式选区间、每倍程 8 个桶；`w2h_only` 开关（`SGLANG_GFX942_MEGA_TP_W2H_ONLY`） |
-| `layers/moe/mega_moe_flydsl.py`、`models/deepseek_v2.py`、`arg_groups/overrides.py`、`environ.py` | `--moe-a2a-backend megamoe` 在 `SGLANG_GFX942_MEGA_MOE=tp|ep` 时转到上面的实现；TP 模式保留 `--ep-size 1`；新增环境变量 `SGLANG_GFX942_MEGA_TP_DECODE_AR`（默认关，`launch_server_c.sh` 对 `MOE=tp` 默认打开）、`SGLANG_GFX942_MEGA_TP_WARMUP`（默认开）、`SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT`（默认开即上游 TUNE；`launch_server_c.sh` 12-13 默认关，12-14 起默认开）、`SGLANG_GFX942_MEGA_TP_W2H_ONLY`（默认关）和 `SGLANG_GFX942_MEGA_EP_WARMUP`（默认开）；`mytest/env_dsv41.sh` 设 `TRITON_CACHE_AUTOTUNING=1`，MegaMoE TP 树默认 M25 |
+| `layers/moe/mega_moe_flydsl.py`、`models/deepseek_v2.py`、`arg_groups/overrides.py`、`environ.py` | `--moe-a2a-backend megamoe` 在 `SGLANG_GFX942_MEGA_MOE=tp|ep` 时转到上面的实现；TP 模式保留 `--ep-size 1`；新增环境变量 `SGLANG_GFX942_MEGA_TP_DECODE_AR`（默认关，`launch_server_c.sh` 对 `MOE=tp` 默认打开）、`SGLANG_GFX942_MEGA_TP_WARMUP`（默认开）、`SGLANG_GFX942_MEGA_TP_STREAM_HSPLIT`（默认开即上游 TUNE；`launch_server_c.sh` 12-13 默认关，12-14 起默认开）、`SGLANG_GFX942_MEGA_TP_W2H_ONLY`（默认关，`launch_server_c.sh` 12-14 起缺省开）和 `SGLANG_GFX942_MEGA_EP_WARMUP`（默认开）；`mytest/env_dsv41.sh` 设 `TRITON_CACHE_AUTOTUNING=1`，MegaMoE TP 树默认 M25 |
 | `kernels/ops/gemm/fp8_kernel.py` | HIP 上按调优配置使用已有的 split-K / swap-AB 块量化 FP8 kernel |
 | `kernels/ops/attention/dsv4/triton_sparse_decode/triton_mla_kernels_decode_fused.py` | `SGLANG_GFX942_HIP_SPARSE_DECODE_HEAD_GROUPS=1`（默认关闭）：CUDA graph 中 > 16 头的 decode 走 HIP head-group kernel（第 3 节） |
 | `kernels/ops/gemm/configs/*AMD_Instinct_MI325X*block_shape=[32, 32].json`（15 个） | MI325X 上 V4.1 32×32 块量化线性层的调优配置（第 2 节） |
@@ -507,7 +507,7 @@ M25（`30f5a30c5`，12-14 测试时的最新版）在 M14c 之上的改动：
   区间内补到每个倍程 8 个桶中的下一个（补齐 < 12.5%，不跨出区间）。这替代了原来的 64 行桶（M_r 257 补到 320，+25%）和 1024 起的 256 行桶（1025 补到 1280）。`w2h_only` 若仍用 64 行桶，5 行的短 extend 要补到 64 行。区间外不补齐。EP 和 ar 实例的预热尺寸不变。
 - **开关**：
   - `SGLANG_GFX942_MEGA_TP_W2H_ONLY`（新，默认关）：两个实例都按 `w2h_only` 建；
-  - `launch_server_c.sh`：`MEGA_TP_STREAM_HSPLIT` 默认改为 1，新增 `MEGA_TP_W2H_ONLY`；
+  - `launch_server_c.sh`：`MEGA_TP_STREAM_HSPLIT` 默认改为 1；新增 `MEGA_TP_W2H_ONLY`，端到端测完后缺省改为 1（见本节结论）；
   - `env_dsv41.sh` 默认指向 M25（`/sgl-workspace/aiter-megatp-m25`）。
 - **工具**：
   - `check_mega_moe_gfx942.py`：增加 `f32g` 参考（stream H 切的 mid 从 f32 按 1×128 组量化，同上游 M16a）和 `--w2h-only`；
@@ -591,7 +591,7 @@ M25 主配置比 M14c 关闭时还少 2.4 GB：M24 分块转换减少了碎片�
 - **与上游实测的代价对照**：上游测得 ar bs 1 慢 1.5–4%，ag_rs 每卡 1–64 行慢 3–11%。本子集 decode 每实例 bs ≥ 2，没有 bs 1；每卡 ≤ 64 行的短 extend 只出现在纯 decode 每条请求开头（256 token，每卡 64 行），只影响 TTFT，不计入 TPOT。
 - **正确性**：17.27/1k，severe 0，needle 9/9。
 
-**结论**：本子集上 `w2h_only` 的 KV 池多 72%，性能与默认构造持平。需要更大 KV 池（长上下文、高并发、更多前缀缓存）时建议打开（`MEGA_TP_W2H_ONLY=1`）。主配置仍用默认构造（上游默认）。
+**结论**：本子集上 `w2h_only` 的 KV 池多 72%，性能与默认构造持平，所以 `launch_server_c.sh` 缺省改为 `w2h_only`（`MEGA_TP_W2H_ONLY=0` 用默认构造）。性能报告的表格仍是默认构造的测量（`c2x4_tp_m25`），两者各组中位数相差 ≤ 0.3%。
 
 ## 复现
 
